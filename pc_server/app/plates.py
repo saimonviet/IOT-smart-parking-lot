@@ -374,14 +374,14 @@ class CameraQueue:
             return time.time() - self.waiting[gate] >= self.window
         return True
 
-    def acquire(self, gate, timeout, use_window=True):
+    def acquire(self, gate, timeout, use_window=True, cancel=None):
         t0 = time.time()
         with self.cv:
             self.waiting[gate] = t0
             try:
                 while not self._turn(gate, use_window):
                     left = timeout - (time.time() - t0)
-                    if left <= 0:
+                    if left <= 0 or (cancel is not None and cancel.is_set()):
                         return False
                     self.cv.wait(min(0.05, left))
                 self.owner = gate
@@ -404,6 +404,12 @@ class PlateReader:
         self.recent = []  # vài lần đọc gần nhất (hiện trên trang Thiết bị)
         self._load_lock = threading.Lock()
         self.queue = CameraQueue()
+        self._cancel = {"in": threading.Event(), "out": threading.Event()}   # Pi báo xe đã rời cổng -> dừng quét
+
+    def cancel(self, gate):
+        """Pi báo cảm biến không còn thấy xe ở cổng `gate`: dừng lượt quét đang chạy (hoặc đang chờ camera)."""
+        if gate in self._cancel:
+            self._cancel[gate].set()
 
     def ensure_model(self):
         with self._load_lock:
@@ -445,23 +451,30 @@ class PlateReader:
     FLASH_WARMUP_S = 0.25  # chờ cảm biến ảnh chỉnh lại độ phơi sáng sau khi bật flash
 
     def read(self, gate, budget=None):
-        """Đọc biển số ở một cổng. `budget` = tổng số giây được phép (gồm chờ lượt + xoay camera + chụp + nhận diện).
+        """Đọc biển số ở một cổng: xoay camera về cổng, bật flash rồi QUÉT LIÊN TỤC (chụp + nhận diện từng ảnh)
+        tới khi chốt được biển (PLATE_CONFIRM ảnh đọc ra cùng một biển hợp lệ), Pi báo xe đã rời cổng (cancel),
+        hoặc hết `budget` giây (gồm chờ lượt camera + xoay + quét). Dừng quét = ESP32 không chụp nữa, tắt flash.
 
-        Trả về dict: plate (chuẩn hóa hoặc None), display, conf, valid, image (đường dẫn ảnh bằng chứng), reason,
+        Trả về dict: plate (chuẩn hóa hoặc None), display, conf, image (ảnh bằng chứng), reason, cancelled,
         timing {wait_ms, aim_ms, frames, capture_ms, detect_ms, read_ms} để biết chậm ở bước nào.
         """
         t0 = time.time()
+        cancel = self._cancel.get(gate) or threading.Event()
+        cancel.clear()
         aim = bool(self.cam.cfg.get("aim")) and self.enabled
         budget = budget or (config.PLATE_BUDGET + (config.PLATE_AIM_MAX_S if aim else 0))
         t = {"wait_ms": 0, "aim_ms": 0, "frames": 0, "capture_ms": 0, "detect_ms": 0, "flash": False}
-        if not self.queue.acquire(gate, timeout=max(0.5, budget - 1.0), use_window=aim):
-            res = self._done(gate, None, 0.0, None, "Camera đang bận với cổng kia quá lâu")
+        if not self.queue.acquire(gate, timeout=max(0.5, budget - 1.0), use_window=aim, cancel=cancel):
+            if cancel.is_set():
+                res = self._cancelled(gate)
+            else:
+                res = self._done(gate, None, 0.0, None, "Camera đang bận với cổng kia quá lâu")
             res["timing"] = {**t, "wait_ms": int((time.time() - t0) * 1000), "read_ms": int((time.time() - t0) * 1000)}
             return res
         try:
             t["wait_ms"] = int((time.time() - t0) * 1000)
             self._t = t
-            if aim:
+            if aim and not cancel.is_set():
                 ta = time.time()
                 r = self.cam.aim(gate, timeout=config.PLATE_AIM_MAX_S)
                 t["aim_ms"] = int((time.time() - ta) * 1000)
@@ -470,14 +483,12 @@ class PlateReader:
                     res["timing"] = {**t, "read_ms": int((time.time() - t0) * 1000)}
                     return res
             flash = int(self.cam.cfg.get("flash") or 0)
-            if flash > 0 and self.enabled:
+            if flash > 0 and self.enabled and not cancel.is_set():
                 t["flash"] = self.cam.set_flash(flash)
                 if t["flash"]:
                     time.sleep(self.FLASH_WARMUP_S)
             try:
-                # phần còn lại cho chụp + nhận diện (tối đa PLATE_BUDGET)
-                left = min(config.PLATE_BUDGET, budget - (time.time() - t0))
-                res = self._read(gate, max(0.8, left), time.time())
+                res = self._scan(gate, budget, t0, cancel)
             finally:
                 if t["flash"]:
                     self.cam.set_flash(0)
@@ -486,63 +497,82 @@ class PlateReader:
         finally:
             self.queue.release(gate)
 
-    def _read(self, gate, budget, t0):
+    def _cancelled(self, gate):
+        r = self._done(gate, None, 0.0, None, "Xe đã rời cổng trước khi đọc được biển — dừng quét")
+        r["cancelled"] = True
+        return r
+
+    def _scan(self, gate, budget, t0, cancel):
         model = self.ensure_model()
         if not self.enabled:
             return self._done(gate, None, 0.0, None, "Chưa cấu hình camera biển số")
         if not model.ready:
             return self._done(gate, None, 0.0, None, model.error)
         roi = (self.cam.cfg.get("roi") or {}).get(gate)
-        # 1) CHỤP: lấy liền PLATE_FRAMES ảnh từ ESP32 (xe đang đứng yên ở cổng) — dành ~30% thời gian cho bước nhận diện
-        shots = []
-        tc = time.time()
-        while len(shots) < config.PLATE_FRAMES:
-            left = budget - (time.time() - t0)
-            if shots and left < budget * 0.3:
-                break
-            img = self.cam.grab(timeout=max(0.3, left * 0.7))
-            if img is None:
-                break
-            shots.append(img)
-            if len(shots) < config.PLATE_FRAMES and config.PLATE_FRAME_GAP_S > 0:
-                time.sleep(config.PLATE_FRAME_GAP_S)
-        self._t["capture_ms"] = int((time.time() - tc) * 1000)
-        self._t["frames"] = frames = len(shots)
-        if self.cam.cfg.get("url") and not str(self.cam.cfg["url"]).startswith("http"):
-            self.cam.next_file()
-        # 2) NHẬN DIỆN cả loạt ảnh rồi bỏ phiếu: biển đọc giống nhau ở nhiều ảnh, độ tin cậy cao thì thắng
-        votes = defaultdict(float)
+        votes = defaultdict(float)      # tổng điểm mỗi biển (kể cả đọc chưa chắc) -> đoán khi hết giờ
+        hits = defaultdict(int)         # số ảnh đọc ra biển HỢP LỆ, đủ tin cậy
+        conf_sum = defaultdict(float)
         best_img, best_score, per_frame = None, -1.0, []
-        td = time.time()
-        for img in shots:
+        frames, winner, cancelled = 0, None, False
+        while True:
+            if cancel.is_set():
+                cancelled = True
+                break
+            left = budget - (time.time() - t0)
+            if left <= 0:
+                break
+            tc = time.time()
+            img = self.cam.grab(timeout=max(0.3, min(2.0, left)))
+            self._t["capture_ms"] += int((time.time() - tc) * 1000)
+            if img is None:              # ESP32 lỡ một ảnh: thử lại, không bỏ cả lượt
+                time.sleep(0.2)
+                continue
+            frames += 1
+            td = time.time()
             view, (ox, oy) = _crop_roi(img, roi)
             reads = model.recognize(view)
+            self._t["detect_ms"] += int((time.time() - td) * 1000)
             if not reads:
                 per_frame.append(None)
-                best_img = best_img if best_img is not None else img
-                continue
-            plate, conf, box = reads[0]  # biển lớn nhất trong làn = xe đang ở cổng
-            per_frame.append(f"{plate or '?'}:{conf:.2f}")
-            score = conf * (1.0 if is_valid(plate) else 0.3)
-            votes[plate] += score
-            if score > best_score:
-                best_score = score
-                best_img = self._annotate(img, [box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy], plate)
-        self._t["detect_ms"] = int((time.time() - td) * 1000)
-        self._t["per_frame"] = per_frame   # vd ["51G12345:0.91", "51G12345:0.88", None] — xem ảnh nào hỏng
+                if best_img is None:
+                    best_img = img
+            else:
+                plate, conf, box = reads[0]  # biển lớn nhất trong làn = xe đang ở cổng
+                per_frame.append(f"{plate or '?'}:{conf:.2f}")
+                valid = bool(plate) and is_valid(plate)
+                score = conf * (1.0 if valid else 0.3)
+                votes[plate] += score
+                if score > best_score:
+                    best_score = score
+                    best_img = self._annotate(img, [box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy], plate)
+                if valid and conf >= AI["min_conf"]:
+                    hits[plate] += 1
+                    conf_sum[plate] += conf
+                    if hits[plate] >= config.PLATE_CONFIRM:
+                        winner = plate
+                        break
+            if config.PLATE_FRAME_GAP_S > 0:
+                time.sleep(config.PLATE_FRAME_GAP_S)
+        self._t["frames"] = frames
+        self._t["per_frame"] = per_frame[-12:]   # vd ["51G12345:0.91", None, "51G12345:0.88"] — xem ảnh nào hỏng
+        if self.cam.cfg.get("url") and not str(self.cam.cfg["url"]).startswith("http"):
+            self.cam.next_file()
+        if cancelled and winner is None:
+            return self._cancelled(gate)
         if frames == 0:
             return self._done(gate, None, 0.0, None, f"Không lấy được ảnh: {self.cam.error}")
         image = self._save(gate, best_img)
+        if winner is None and hits:      # hết giờ: lấy biển đọc chắc chắn nhiều lần nhất (dù chưa đủ PLATE_CONFIRM)
+            winner = max(hits, key=lambda p: (hits[p], conf_sum[p]))
+        if winner:
+            return self._done(gate, winner, conf_sum[winner] / hits[winner], image, "")
         if not votes:
-            return self._done(gate, None, 0.0, image, "Không thấy biển số trong ảnh")
-        plate = max(votes, key=votes.get)
-        conf = min(1.0, votes[plate] / frames)
-        if not plate:
+            return self._done(gate, None, 0.0, image, f"Không thấy biển số sau {frames} ảnh")
+        guess = max(votes, key=votes.get)
+        if not guess:
             return self._done(gate, None, 0.0, image, "Thấy biển nhưng không đọc được ký tự")
-        if not is_valid(plate) or conf < AI["min_conf"]:
-            return self._done(gate, None, conf, image, f"Đọc chưa chắc chắn ({pretty(plate)}, {conf:.0%})",
-                              guess=plate)
-        return self._done(gate, plate, conf, image, "")
+        return self._done(gate, None, min(1.0, votes[guess] / frames), image,
+                          f"Đọc chưa chắc chắn sau {frames} ảnh ({pretty(guess)})", guess=guess)
 
     def _done(self, gate, plate, conf, image, reason, guess=None):
         r = {"gate": gate, "plate": plate, "display": pretty(plate) if plate else None, "conf": round(conf, 3),

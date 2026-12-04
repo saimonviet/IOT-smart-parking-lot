@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { ChevronLeft, ChevronRight, Download } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Download, Trash2 } from 'lucide-react'
+import { useAuth } from '../App.jsx'
 import { api, tokenUrl } from '../api'
 import { fmtDuration, fmtPlate, fmtTime, money } from '../utils'
 import { useLayout } from '../useLayout'
@@ -12,6 +13,9 @@ export default function History() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const { layout, label } = useLayout()
+  const { user } = useAuth()
+  const [reload, setReload] = useState(0)
+  const [msg, setMsg] = useState(null)
 
   const params = () => Object.fromEntries(Object.entries(filters).filter(([, v]) => v))
 
@@ -21,9 +25,23 @@ export default function History() {
     const q = new URLSearchParams({ page, size: SIZE, ...params() })
     api('/history?' + q).then((d) => alive && setData(d)).finally(() => alive && setLoading(false))
     return () => { alive = false }
-  }, [page, filters])
+  }, [page, filters, reload])
 
   const set = (k) => (e) => { setPage(1); setFilters({ ...filters, [k]: e.target.value }) }
+  const resetHistory = async () => {
+    const text = 'Xóa toàn bộ lịch sử đỗ xe?' + String.fromCharCode(10, 10)
+      + 'Xóa các lượt đỗ đã rời ô (thống kê doanh thu, biểu đồ cũng mất theo). '
+      + 'Giữ lại các ô đang có xe. Không thể hoàn tác.'
+    if (!window.confirm(text)) return
+    try {
+      const r = await api('/history/reset', { method: 'POST' })
+      setMsg({ ok: true, text: `Đã xóa ${r.sessions} lượt đỗ` })
+      setPage(1)
+      setReload((n) => n + 1)
+    } catch (e) {
+      setMsg({ ok: false, text: e.message })
+    }
+  }
   const pages = data ? Math.max(1, Math.ceil(data.total / SIZE)) : 1
 
   return (
@@ -33,8 +51,16 @@ export default function History() {
           <h2>Lịch sử đỗ xe</h2>
           <p className="muted">Mỗi dòng là một lượt đỗ, được ghi tự động khi camera thấy xe vào/ra ô.</p>
         </div>
-        <a className="btn" href={tokenUrl('/history/export.csv', params())}><Download size={16} /> Xuất CSV</a>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <a className="btn" href={tokenUrl('/history/export.csv', params())}><Download size={16} /> Xuất CSV</a>
+          {user?.role === 'admin' && (
+            <button className="btn btn-danger" onClick={resetHistory} title="Xóa lượt đỗ đã rời ô; giữ ô đang có xe">
+              <Trash2 size={16} /> Xóa lịch sử đỗ xe
+            </button>
+          )}
+        </div>
       </div>
+      {msg && <div className={msg.ok ? 'notice notice-ok' : 'notice'}>{msg.text}</div>}
 
       <div className="card filters">
         <label>Ô đỗ

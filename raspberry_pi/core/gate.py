@@ -19,6 +19,7 @@ class Gate(threading.Thread):
         self.link, self.screen = link, screen
         self.clear_delay = cfg["gates"]["clear_delay_s"]
         self.new_car_gap = cfg["gates"].get("new_car_gap_s", 1.0)
+        self.cancel_after = cfg["gates"].get("cancel_after_s", 3.0)   # đang quét biển mà cảm biến trống chừng này giây -> hủy
         self.timeout = cfg["server"]["request_timeout_s"]
         self.offline_open = cfg.get("offline", {}).get("policy", "open") == "open"
         self.state = "IDLE"
@@ -97,13 +98,25 @@ class Gate(threading.Thread):
     def on_arrival(self):
         self.clear_since = None
         print(f"[gate {self.name}] phát hiện xe ({self.sensor.distance:.0f} cm)")
+        if self.name == "in":
+            self.screen.hold(self.screen.message(["Đang đọc", "biển số..."]))
         t0 = time.time()
-        res = self.link.request(self.name, self.timeout)   # None = mất server / quá hạn
+        # server xoay ESP32-CAM về cổng và quét liên tục tới khi đọc được biển; xe rời cảm biến >= cancel_after giây
+        # thì báo server dừng quét. None = mất server / quá hạn
+        res = self.link.request(self.name, self.timeout,
+                                cancel_check=lambda: self._clear_for(self.sensor.present, self.cancel_after))
         t_res = time.time()
         self._decide(res)
         self._log_timing(res, t0, t_res)
 
     def _decide(self, res):   # KHÔNG đặt tên _handle: Python 3.13 Thread đã dùng self._handle
+        if res is not None and res.get("cancelled"):
+            # xe đã rời cổng khi server chưa đọc được biển: không mở rào; DENIED sẽ đóng rào nếu đang mở rồi về IDLE
+            print(f"[gate {self.name}] xe rời cổng, dừng quét biển số")
+            if self.name == "in":
+                self.screen.release()
+            self.state = "DENIED"
+            return
         if self.name == "in":
             self._entry(res)
         else:
@@ -149,10 +162,14 @@ class Gate(threading.Thread):
 
     def _log_timing(self, res, t0, t_res):
         """In thời gian một lượt xe: server xử lý (đọc biển...) và mạng -> quyết định mở rào."""
+        if (res or {}).get("cancelled"):
+            print(f"[timing {self.name}] hủy (xe rời đi) sau {time.time() - t0:.2f}s quét biển số")
+            return
         t = (res or {}).get("timing") or {}
         srv = f"server {t['total_ms']} ms" if "total_ms" in t else ("mất server" if res is None else "server ?")
         if "read_ms" in t:
             srv += f" (đọc biển {t['read_ms']} ms, {t.get('frames', 0)} ảnh)"
         net = (t_res - t0) * 1000 - t.get("total_ms", 0)
-        verdict = "MỞ RÀO" if self.state == "OPEN" else "giữ rào"
+        verdict = ("MỞ RÀO" if self.state == "OPEN" else
+                   "hủy (xe rời đi)" if (res or {}).get("cancelled") else "giữ rào")
         print(f"[timing {self.name}] {verdict} sau {time.time() - t0:.2f}s: {srv}, mạng ~{max(0, net):.0f} ms")

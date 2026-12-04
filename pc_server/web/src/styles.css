@@ -272,7 +272,7 @@ code { background: #0d1527; border: 1px solid var(--card-b); border-radius: 6px;
 .inline { display: flex; gap: 8px; }
 .inline select { flex: 1; min-width: 0; }
 
-.roi-stage { position: relative; width: 100%; max-height: 72vh; border-radius: 14px; overflow: hidden; background: #070c18; }
+.roi-stage { position: relative; width: 100%; margin: 0 auto; border-radius: 14px; overflow: hidden; background: #070c18; }
 .roi-stage img, .roi-stage svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .roi-stage img { object-fit: fill; user-select: none; }
 .roi-stage svg { touch-action: none; }

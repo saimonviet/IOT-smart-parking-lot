@@ -257,12 +257,18 @@ Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-
 | `PLATE_REQUIRED` | `1` | `1` = không đọc được biển thì không mở rào; `0` = vẫn cho qua, chỉ ghi cảnh báo |
 | `PLATE_MIN_CONF` | `0.5` | dưới ngưỡng tin cậy này coi như không đọc được |
 | `PLATE_MATCH_DIST` | `1` | cổng ra chấp nhận lệch tối đa n ký tự so với lúc vào (khi chỉ có 1 xe khớp) |
-| `PLATE_FRAMES` | `3` | số ảnh chụp liền mỗi lượt xe; chụp xong mới nhận diện cả loạt rồi bỏ phiếu |
+| `PLATE_SCAN_MAX_S` | `30` | xe ở cổng: quét liên tục (chụp + nhận diện) tối đa bấy nhiêu giây (tự rút ngắn theo `request_timeout_s` của Pi) |
+| `PLATE_CONFIRM` | `2` | số ảnh đọc ra cùng một biển hợp lệ thì chốt biển, dừng quét, mở rào |
 | `PLATE_FRAME_GAP_S` | `0.1` | nghỉ giữa 2 lần chụp |
-| `PLATE_BUDGET` | `4.0` | giây tối đa để đọc biển (tự rút ngắn theo `request_timeout_s` của Pi) |
+| `PLATE_BUDGET` | `4.0` | giây đọc biển khi bấm *Đọc thử* trên web |
+
+**Luồng quét biển.** Cảm biến siêu âm thấy xe → Pi gửi `arrive` → server xoay ESP32-CAM về cổng, bật flash, chụp + nhận diện
+liên tục tới khi `PLATE_CONFIRM` ảnh đọc ra cùng một biển → trả kết quả, Pi mở rào. Nếu cảm biến trống liên tục
+`gates.cancel_after_s` giây (mặc định 3) trong lúc quét, Pi gửi `cancel` → server dừng quét, tắt flash, không cấp ô.
+Hết `PLATE_SCAN_MAX_S` mà chưa chốt: lấy biển đọc chắc chắn nhiều lần nhất, không có thì từ chối (chờ bảo vệ nhập tay).
 | `PLATE_CAM_URL` | (trống) | địa chỉ ESP32-CAM ban đầu; có thể là **thư mục ảnh** để chạy thử không cần ESP32 |
 
-**Đèn flash và thời gian xử lý.** Trang Thiết bị → Camera biển số có thanh *Đèn flash khi chụp biển* (0 = tắt): server bật flash ESP32-CAM ngay trước khi chụp và tắt sau khi đọc xong (thêm ~0,25 s). Mỗi lượt xe được ghi thời gian từng bước vào Nhật ký (loại `timing`, ví dụ *Cổng vào: 51G-123.45, cho qua — tổng 640 ms, đọc biển 610 ms = 2 ảnh (chụp 420 ms, nhận diện 150 ms)*), cột thời gian ở trang Xe ra vào, và dòng `[timing in]` trên console của Pi (gồm cả thời gian chờ camera xoay và mạng). Lượt quá 4 s được đánh dấu cảnh báo.
+**Đèn flash và thời gian xử lý.** Trang Thiết bị → Camera biển số có thanh *Đèn flash khi chụp biển* (0 = tắt): server bật flash ESP32-CAM ngay trước khi chụp và tắt sau khi đọc xong (thêm ~0,25 s). Mỗi lượt xe được ghi thời gian từng bước vào Nhật ký (loại `timing`, ví dụ *Cổng vào: 51G-123.45, cho qua — tổng 640 ms, đọc biển 610 ms = 2 ảnh (chụp 420 ms, nhận diện 150 ms)*), cột thời gian ở trang Xe ra vào, và dòng `[timing in]` trên console của Pi (gồm cả thời gian chờ camera xoay và mạng). Lượt quá 10 s được đánh dấu cảnh báo.
 
 Test camera + động cơ bước từ máy tính: `python tools/plate_cam_test.py --url http://<ip-esp32> --key <CAM_KEY>` (thư mục `pc_server`) — phím `i`/`o` xoay về cổng, `,` `.` nhích ±16 bước, `<` `>` ±128, `1`/`2` lưu vị trí cổng VÀO/RA, `t` chạy thử xoay qua lại 3 lượt, `c` chụp + nhận diện như server. Mặc định camera nghỉ (không stream), chỉ chụp khi bấm `c`; thêm `--stream` để xem luồng liên tục (cần đặt `STREAM_ENABLED = true` trong firmware — mặc định tắt, cổng 81 không mở).
 

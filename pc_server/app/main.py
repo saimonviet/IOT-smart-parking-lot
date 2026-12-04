@@ -450,6 +450,29 @@ def camera_raw(user=Depends(auth.require_admin)):
     return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+def _raw_jpeg():
+    frame, _ = source.get()
+    if frame is None and config.REFERENCE_PATH.exists():
+        frame = cv2.imread(str(config.REFERENCE_PATH))
+    if frame is None:
+        return None
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else None
+
+
+@app.get("/api/camera/raw-stream")
+async def camera_raw_stream(user=Depends(auth.require_admin)):
+    """Luồng MJPEG khung hình gốc (không vẽ ROI) để vừa xem camera trực tiếp vừa chỉnh vùng ô."""
+    async def gen():
+        while True:
+            jpg = await asyncio.get_running_loop().run_in_executor(None, _raw_jpeg)
+            if jpg:
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+            await asyncio.sleep(0.12)
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/state")
 def get_state(user=Depends(auth.current_user)):
     return full_state()
@@ -469,6 +492,15 @@ def get_overview(user=Depends(auth.current_user)):
 def get_history(page: int = 1, size: int = 15, slot: int = 0, status: str = "",
                 date_from: str = "", date_to: str = "", user=Depends(auth.current_user)):
     return stats.history(max(page, 1), min(size, 100), slot or None, status, date_from, date_to)
+
+
+@app.post("/api/history/reset")
+def reset_history(user=Depends(auth.require_admin)):
+    """Xóa lịch sử đỗ xe: các lượt đỗ đã rời ô. Giữ lượt ĐANG đỗ (ô đang có xe vẫn tính giờ, tính phí tiếp)."""
+    n = db.one("SELECT COUNT(*) c FROM sessions WHERE exit_at IS NOT NULL")["c"]
+    db.execute("DELETE FROM sessions WHERE exit_at IS NOT NULL")
+    state.log("warn", "history_reset", f"Quản lý {user['sub']} xóa lịch sử đỗ xe: {n} lượt đỗ")
+    return {"ok": True, "sessions": n}
 
 
 @app.get("/api/history/export.csv")
@@ -709,8 +741,11 @@ async def handle_pi_message(conn, msg, ip):
         if config.VIDEO_SOURCE == "auto" and msg.get("stream_port"):
             source.set_source(f"http://{ip}:{msg['stream_port']}/stream.mjpg")
     elif t == "arrive":
-        # đọc biển số mất 1–3 giây -> chạy riêng, không chặn các tin khác của Pi (telemetry, cổng còn lại)
+        # quét biển số có thể kéo dài -> chạy riêng, không chặn các tin khác của Pi (telemetry, cancel, cổng còn lại)
         asyncio.create_task(process_arrival(conn, msg.get("gate"), msg.get("timeout")))
+    elif t == "cancel":
+        # cảm biến không còn thấy xe ở cổng vài giây -> dừng quét (ESP32 thôi chụp, tắt flash)
+        plates.cancel("in" if msg.get("gate") == "in" else "out")
     elif t == "telemetry":
         hub.pi_telemetry = msg.get("data", {})
     elif t == "log":
@@ -724,9 +759,22 @@ async def process_arrival(conn, gate, pi_timeout=None):
     if plates.enabled:
         # trả lời trước khi Pi hết kiên nhẫn (Pi quá hạn sẽ tự chuyển chế độ offline).
         # budget gồm cả chờ lượt camera (cổng kia đang đọc) + xoay động cơ bước + chụp + nhận diện
-        cap = config.PLATE_BUDGET + (config.PLATE_AIM_MAX_S + config.PLATE_BUDGET if plates.cam.cfg.get("aim") else 0)
+        # quét liên tục tới khi chốt được biển / Pi báo xe đã đi (cancel) / hết giờ
+        cap = config.PLATE_SCAN_MAX_S + (config.PLATE_AIM_MAX_S if plates.cam.cfg.get("aim") else 0)
         budget = max(0.8, min(cap, float(pi_timeout or 3.0) - 1.0))
         read = await asyncio.get_running_loop().run_in_executor(None, plates.read, gate, budget)
+    if read and read.get("cancelled"):
+        # xe lùi đi / không còn ở cổng: không cấp ô, không tính lượt, chỉ báo Pi và ghi nhật ký
+        ms = int((time.time() - t0) * 1000)
+        body = {"type": "entry_result" if gate == "in" else "exit_result", "allowed": False, "cancelled": True,
+                "screen": {"title": "Đã hủy", "lines": []}, "timing": {**(read.get("timing") or {}), "total_ms": ms}}
+        try:
+            await conn.send(body)
+        except Exception:
+            pass
+        state.log("info", "gate_cancel", f"Cổng {'vào' if gate == 'in' else 'ra'}: xe rời đi khi chưa đọc được biển "
+                                         f"— dừng quét sau {ms / 1000:.1f} s ({(read.get('timing') or {}).get('frames', 0)} ảnh)")
+        return
     if gate == "in":
         res = state.handle_entry(read)
         body = {"type": "entry_result", **res}
@@ -760,7 +808,7 @@ def _log_timing(gate, read, res, t):
     verdict = "cho qua" if res.get("allowed") else "từ chối"
     msg = f"Cổng {'vào' if gate == 'in' else 'ra'}: {who}, {verdict} — " + ", ".join(parts)
     print("[timing]", msg)
-    state.log("warn" if t["total_ms"] > 4000 else "info", "timing", msg)
+    state.log("warn" if t["total_ms"] > 10000 else "info", "timing", msg)
 
 
 # ----------------------------------------------------------------- biển số / lượt xe
@@ -924,6 +972,36 @@ def get_plate_reads(limit: int = 20, user=Depends(auth.current_user)):
     for r in rows:
         r["display"] = pretty(r["plate"]) if r["plate"] else None
     return rows
+
+
+@app.post("/api/visits/reset")
+def reset_visits(user=Depends(auth.require_admin)):
+    """Xóa lịch sử ra vào: các lượt đã ra, mọi lần đọc biển và ảnh bằng chứng của chúng.
+    Giữ lại lượt xe ĐANG trong bãi (để cổng ra còn khớp biển, tính phí)."""
+    keep = {p for r in db.query("SELECT entry_img FROM visits WHERE status='inside'")
+            if (p := r["entry_img"])}
+    n_visits = db.one("SELECT COUNT(*) c FROM visits WHERE status!='inside'")["c"]
+    n_reads = db.one("SELECT COUNT(*) c FROM plate_reads")["c"]
+    db.execute("UPDATE sessions SET visit_id=NULL WHERE visit_id IN (SELECT id FROM visits WHERE status!='inside')")
+    db.execute("DELETE FROM visits WHERE status!='inside'")
+    db.execute("DELETE FROM plate_reads")
+    n_img = 0
+    root = config.PLATE_IMG_DIR
+    if root.exists():
+        for f in root.glob("*/*.jpg"):
+            if f"{f.parent.name}/{f.name}" not in keep:
+                try:
+                    f.unlink()
+                    n_img += 1
+                except OSError:
+                    pass
+        for d in root.iterdir():
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+    plates.recent.clear()
+    state.log("warn", "history_reset", f"Quản lý {user['sub']} xóa lịch sử ra vào: {n_visits} lượt, "
+                                       f"{n_reads} lần đọc biển, {n_img} ảnh")
+    return {"ok": True, "visits": n_visits, "reads": n_reads, "images": n_img}
 
 
 class PlateBody(BaseModel):

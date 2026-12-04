@@ -71,18 +71,31 @@ class PiLink:
                 pass
         return False
 
-    def request(self, gate, timeout=3.0):
-        """Báo xe tới cổng, chờ server trả lời. Trả về dict hoặc None nếu quá hạn / mất kết nối."""
+    def request(self, gate, timeout=3.0, cancel_check=None):
+        """Báo xe tới cổng, chờ server quét biển số và trả lời.
+
+        Trong lúc chờ, cứ ~0.2 s gọi `cancel_check()`; trả về True (xe đã rời cổng) thì gửi "cancel" để server
+        dừng quét và trả về {"cancelled": True}. Trả về None nếu quá hạn / mất kết nối."""
         q = self._replies[gate]
         while not q.empty():
             q.get_nowait()
-        # gửi kèm thời gian chờ để server biết còn bao lâu cho việc đọc biển số
+        # gửi kèm thời gian chờ để server biết còn bao lâu cho việc quét biển số
         if not self.send({"type": "arrive", "gate": gate, "timeout": timeout}):
             return None
-        try:
-            return q.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            try:
+                return q.get(timeout=min(0.2, left))
+            except queue.Empty:
+                pass
+            if not self.connected:
+                return None
+            if cancel_check and cancel_check():
+                self.send({"type": "cancel", "gate": gate})
+                return {"cancelled": True, "allowed": False}
 
     def _run(self):
         # Không dùng chuỗi CA: chứng chỉ server tự ký, ta tự so vân tay SHA-256 trong _on_open (certificate pinning)

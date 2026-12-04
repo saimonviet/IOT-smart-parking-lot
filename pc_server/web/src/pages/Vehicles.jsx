@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { Car, ChevronLeft, ChevronRight, LogIn, LogOut, Pencil, ScanLine, Search, X } from 'lucide-react'
+import { Car, ChevronLeft, ChevronRight, LogIn, LogOut, Pencil, ScanLine, Search, Trash2, X } from 'lucide-react'
 import { api, tokenUrl } from '../api'
 import { useAuth } from '../App.jsx'
 import { useLayout } from '../useLayout'
@@ -79,6 +79,7 @@ export default function Vehicles() {
   const [viewer, setViewer] = useState(null)
   const [reload, setReload] = useState(0)
   const [err, setErr] = useState(null)
+  const [done, setDone] = useState(null)
 
   useEffect(() => {
     let alive = true
@@ -94,11 +95,24 @@ export default function Vehicles() {
 
   const act = async (fn) => {
     setErr(null)
+    setDone(null)
     try { await fn(); setReload((n) => n + 1) } catch (e) { setErr(e.message) }
   }
   const edit = (v) => {
     const p = window.prompt(`Sửa biển số lượt #${v.id}`, fmtPlate(v.plate))
     if (p && p.trim()) act(() => api(`/visits/${v.id}`, { method: 'PUT', body: { plate: p } }))
+  }
+  const resetHistory = () => {
+    const msg = 'Xóa toàn bộ lịch sử ra vào?\n\n'
+      + '- Xóa các lượt xe đã ra, mọi lần đọc biển số và ảnh bằng chứng.\n'
+      + '- Giữ lại các xe đang trong bãi.\n\n'
+      + 'Không thể hoàn tác.'
+    if (!window.confirm(msg)) return
+    act(async () => {
+      const r = await api('/visits/reset', { method: 'POST' })
+      setPage(1)
+      setDone(`Đã xóa ${r.visits} lượt xe, ${r.reads} lần đọc biển, ${r.images} ảnh`)
+    })
   }
   const checkout = (v) => {
     if (window.confirm(`Kết thúc lượt xe ${fmtPlate(v.plate)} và tính phí?`)) act(() => api(`/visits/${v.id}/checkout`, { method: 'POST' }))
@@ -111,6 +125,11 @@ export default function Vehicles() {
           <h2>Xe ra vào</h2>
           <p className="muted">Mỗi xe được đọc biển số ở cổng vào và cổng ra. Phí tính từ lúc qua cổng vào đến lúc qua cổng ra.</p>
         </div>
+        {isAdmin && (
+          <button className="btn btn-danger" onClick={resetHistory} title="Xóa lượt đã ra + lần đọc biển; giữ xe đang trong bãi">
+            <Trash2 size={16} /> Xóa lịch sử ra vào
+          </button>
+        )}
       </div>
 
       {plateStatus && !plateStatus.enabled && (
@@ -120,6 +139,7 @@ export default function Vehicles() {
         <div className="notice">{plateStatus.model_error || 'Chưa nạp được mô hình biển số'}</div>
       )}
       {err && <div className="notice">{err}</div>}
+      {done && <div className="notice notice-ok">{done}</div>}
 
       <div className="grid-plates">
         <section className="card">

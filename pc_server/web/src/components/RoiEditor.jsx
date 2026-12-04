@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Camera, PenLine, Square, Wand2 } from 'lucide-react'
+import { Camera, PenLine, Radio, Square, Wand2 } from 'lucide-react'
 import { tokenUrl } from '../api'
 
 const centroid = (roi) => [roi.reduce((a, p) => a + p[0], 0) / roi.length, roi.reduce((a, p) => a + p[1], 0) / roi.length]
@@ -16,10 +16,20 @@ export default function RoiEditor({ draft, edit }) {
   const [drawing, setDrawing] = useState(null) // các điểm đã bấm khi đang vẽ lại, null = không vẽ
   const [shot, setShot] = useState(Date.now())
   const [img, setImg] = useState({ ok: null, w: 0, h: 0 })
+  const [live, setLive] = useState(true) // true = stream trực tiếp, false = ảnh tĩnh
   const { width: fw, height: fh } = draft.frame
   const k = fw / 640 // giữ kích thước chữ / điểm nắm ổn định với mọi độ phân giải khung
   const sel = draft.slots.find((s) => s.id === selId)
   const todo = draft.slots.filter((s) => s.roi_todo)
+
+  // kích thước thật của khung camera: lấy từ một ảnh tĩnh (sự kiện load của luồng MJPEG không đáng tin cậy)
+  useEffect(() => {
+    const probe = new Image()
+    probe.onload = () => setImg({ ok: true, w: probe.naturalWidth, h: probe.naturalHeight })
+    probe.onerror = () => setImg({ ok: false, w: 0, h: 0 })
+    probe.src = tokenUrl('/camera/raw.jpg', { t: shot })
+    return () => { probe.onload = probe.onerror = null }
+  }, [shot])
 
   useEffect(() => {
     const onKey = (e) => e.key === 'Escape' && setDrawing(null)
@@ -93,7 +103,11 @@ export default function RoiEditor({ draft, edit }) {
     <div className="editor">
       <div className="editor-main">
         <div className="toolbar">
-          <button className="btn" onClick={() => setShot(Date.now())}><Camera size={15} /> Chụp ảnh mới</button>
+          <div className="seg">
+            <button className={live ? 'on' : ''} onClick={() => { setLive(true); setShot(Date.now()) }}><Radio size={15} /> Trực tiếp</button>
+            <button className={!live ? 'on' : ''} onClick={() => { setLive(false); setShot(Date.now()) }}><Camera size={15} /> Ảnh tĩnh</button>
+          </div>
+          {!live && <button className="btn" onClick={() => setShot(Date.now())}><Camera size={15} /> Chụp ảnh mới</button>}
           {drawing
             ? <button className="btn tool active" onClick={() => setDrawing(null)}><Square size={15} /> Dừng vẽ (Esc)</button>
             : <button className="btn" disabled={!sel} onClick={() => startDraw(selId)}><PenLine size={15} /> Vẽ lại ô {sel?.label}</button>}
@@ -113,12 +127,13 @@ export default function RoiEditor({ draft, edit }) {
           </div>
         )}
 
-        <div className="roi-stage" style={{ aspectRatio: `${fw} / ${fh}` }}>
-          <img src={tokenUrl('/camera/raw.jpg', { t: shot })} alt="Ảnh camera bãi đỗ" draggable={false}
-            onLoad={(e) => setImg({ ok: true, w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-            onError={() => setImg({ ok: false, w: 0, h: 0 })} />
+        {/* khung đúng tỉ lệ fw:fh, co theo cả chiều rộng lẫn chiều cao màn hình -> ảnh và lớp vẽ luôn trùng khít */}
+        <div className="roi-stage" style={{ aspectRatio: `${fw} / ${fh}`, width: `min(100%, calc(72vh * ${fw / fh}))` }}>
+          <img key={`${live}-${shot}`} draggable={false} alt="Camera bãi đỗ"
+            src={tokenUrl(live ? '/camera/raw-stream' : '/camera/raw.jpg', { t: shot })}
+            onError={() => setImg((v) => ({ ...v, ok: false }))} />
           {img.ok === false && <div className="roi-noimg">Chưa có ảnh camera — vẫn chỉnh được vùng, nhưng nên kết nối camera để vẽ chính xác.</div>}
-          <svg ref={svgRef} viewBox={`0 0 ${fw} ${fh}`} className={drawing ? 'drawing' : ''}
+          <svg ref={svgRef} viewBox={`0 0 ${fw} ${fh}`} preserveAspectRatio="none" className={drawing ? 'drawing' : ''}
             onPointerDown={onDown} onPointerMove={onMove} onPointerUp={() => { drag.current = null }}>
             {draft.slots.map((s) => {
               const on = s.id === selId

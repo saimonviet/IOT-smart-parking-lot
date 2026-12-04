@@ -93,7 +93,10 @@ PLATE_MIN_CONF = float(_env("PLATE_MIN_CONF", "0.5"))   # dưới ngưỡng này
 PLATE_FRAMES = max(1, int(_env("PLATE_FRAMES", _env("PLATE_MAX_FRAMES", "3"))))
 PLATE_AIM_MAX_S = float(_env("PLATE_AIM_MAX_S", "6"))   # chờ ESP32 quay động cơ bước về cổng tối đa (giây)
 PLATE_FRAME_GAP_S = float(_env("PLATE_FRAME_GAP_S", "0.1"))   # nghỉ giữa 2 lần chụp (ảnh khác nhau chút -> bỏ phiếu có ý nghĩa)
-PLATE_BUDGET = float(_env("PLATE_BUDGET", "4.0"))       # giây tối đa để đọc biển (còn bị giới hạn theo timeout của Pi)
+PLATE_BUDGET = float(_env("PLATE_BUDGET", "4.0"))       # giây đọc biển khi bấm "Đọc thử" trên web (không có xe thật)
+# Xe thật ở cổng: quét liên tục (chụp + nhận diện liên tiếp) tới khi chốt được biển, Pi báo xe đã đi, hoặc hết giờ
+PLATE_SCAN_MAX_S = float(_env("PLATE_SCAN_MAX_S", "30"))  # quét tối đa (giây) mỗi lượt xe (còn bị giới hạn theo timeout của Pi)
+PLATE_CONFIRM = max(1, int(_env("PLATE_CONFIRM", "2")))  # số ảnh đọc ra CÙNG một biển hợp lệ thì chốt, dừng quét
 # 1 = bắt buộc đọc được biển mới cho vào/ra (đúng nghiệp vụ); 0 = không đọc được vẫn cho qua, chỉ ghi cảnh báo
 PLATE_REQUIRED = _env("PLATE_REQUIRED", "1") == "1"
 PLATE_MATCH_DIST = int(_env("PLATE_MATCH_DIST", "1"))  # cổng ra: chấp nhận lệch tối đa n ký tự so với lúc vào

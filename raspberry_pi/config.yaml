@@ -10,7 +10,7 @@ server:
   key: "DÁN-KHÓA-TỪ-pi_secret.py"   # khóa bí mật dùng chung, KHÔNG chia sẻ. Không bao giờ gửi qua mạng
   fingerprint: ""                   # vân tay SHA-256 chứng chỉ server (ghim chứng chỉ, chống server giả)
   reconnect_s: 3
-  request_timeout_s: 15              # chờ server: chờ lượt camera + ESP32 quay động cơ bước + đọc biển + cấp ô; quá hạn -> offline
+  request_timeout_s: 40             # chờ server tối đa: chờ lượt camera + xoay động cơ bước + quét biển liên tục + cấp ô; quá hạn -> offline
 
 offline:
   policy: deny                      # open = vẫn mở rào khi mất server | deny = không mở
@@ -20,7 +20,8 @@ gates:
   out: {trig: 14, echo: 15,  trigger_cm: 15}    # cảm biến siêu âm cổng ra (TRIG GPIO 14 = chân 8, ECHO GPIO 15 = chân 10)
   clear_delay_s: 2.0                # xe đi khuất khỏi cảm biến bao lâu thì mới đóng rào
   new_car_gap_s: 1.0                # trống >= bấy nhiêu giây rồi lại có xe (rào chưa đóng) = xe mới -> xin cấp ô mới; phải < clear_delay_s
-  sample_hz: 10
+  sample_hz: 5                      # số lần đo siêu âm mỗi giây (cần 3 lần liên tiếp mới đổi trạng thái -> ~0.6 s)
+  cancel_after_s: 3.0               # đang quét biển mà cảm biến trống liên tục chừng này giây -> báo server dừng quét, không mở rào
 
 barrier:                            # 2 servo SG90 (dây tín hiệu màu cam/vàng)
   in_pin: 12                        # servo rào vào (GPIO 12 = chân vật lý 32)
