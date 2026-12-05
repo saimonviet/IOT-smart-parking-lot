@@ -186,6 +186,12 @@ linh kiện nào lỗi thì in `[!] ...` kèm lý do. Cách xử lý nằm trong
 
 Máy tính và Pi phải cùng mạng Wi-Fi/LAN và cho phép cổng **8443** qua tường lửa.
 
+**Web quản lý:** máy này dùng `http://localhost:8000`; máy khác trong LAN dùng `https://<ip-máy-chủ>:8443`
+(chứng chỉ tự ký → trình duyệt cảnh báo lần đầu, chọn tiếp tục). Nếu mở cổng 8000 ra mạng (`HTTP_HOST=0.0.0.0`), máy khác
+vào bằng http bị **tự chuyển sang https** (`WEB_FORCE_HTTPS=1`) để mật khẩu và token không đi dạng chữ rõ. Mọi câu trả lời có
+header bảo mật (CSP chỉ chạy script của server, chặn nhúng iframe, `Referrer-Policy: no-referrer` để token trên URL ảnh/stream
+không lọt sang trang khác, API `Cache-Control: no-store`); tài liệu API `/docs` tắt (bật bằng `API_DOCS=1`).
+
 ```powershell
 cd pc_server
 $env:DETECTOR="yolo"            # xe thật; xe mô hình / hộp đồ chơi thì dùng "background"; mô hình tự train: "classifier"
@@ -232,7 +238,7 @@ Trên dashboard, thanh trên cùng sẽ báo Raspberry Pi và Camera chuyển sa
 
 ## Nhận diện biển số (ESP32-CAM)
 
-Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-CAM gắn trên động cơ bước 28BYJ-48** (mạch ULN2003 nối vào GPIO 14/15/13/12 của chính ESP32-CAM — Pi không còn chân trống). Cảm biến cổng nào có xe → Pi báo server → server gọi `/aim?gate=in|out`, ESP32 quay camera về cổng đó (chờ hết rung) → server chụp liền 3 ảnh → nhận diện → bỏ phiếu. Hai cổng cùng có xe thì **cổng ra được quét trước**, xe vào xếp hàng chờ (server điều phối, một lượt đang đọc không bị ngắt). Vị trí 2 cổng chỉnh bằng nút nhích ±16/±128 bước trên trang cài đặt của ESP32 (`http://<ip>/?key=...`) rồi bấm "Lưu chỗ này = cổng VÀO/RA"; vị trí được nhớ qua mất điện. Bật "Camera xoay bằng động cơ bước" ở trang Thiết bị. Không dùng động cơ: tắt ô đó, đặt camera nhìn cả hai làn và chia vùng ảnh mỗi làn một nửa.
+Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-CAM gắn trên động cơ bước 28BYJ-48** (mạch ULN2003 nối vào GPIO 14/15/13/12 của chính ESP32-CAM — Pi không còn chân trống). Cảm biến cổng nào có xe → Pi báo server → server gọi `/aim?gate=in|out`, ESP32 quay camera về cổng đó (chờ hết rung) → server chụp liền 3 ảnh → nhận diện → bỏ phiếu. Hai cổng cùng có xe thì **cổng ra được quét trước**, xe vào xếp hàng chờ (server điều phối, một lượt đang đọc không bị ngắt). Vị trí 2 cổng chỉnh bằng nút nhích ±16/±128 bước trên trang cài đặt của ESP32 (`http://<ip>`, nhập `CAM_KEY` ngay trên trang — trình duyệt tự ký lệnh, khóa không gửi qua mạng) rồi bấm "Lưu chỗ này = cổng VÀO/RA"; vị trí được nhớ qua mất điện. Bật "Camera xoay bằng động cơ bước" ở trang Thiết bị. Không dùng động cơ: tắt ô đó, đặt camera nhìn cả hai làn và chia vùng ảnh mỗi làn một nửa.
 
 ```
  xe tới cổng ─► Pi (siêu âm) ──"arrive"──► server ──GET /capture──► ESP32-CAM
@@ -241,6 +247,14 @@ Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-
              vào: biển mới → ghi lượt + cấp ô  │  ra: khớp lượt vào (lệch ≤1 ký tự) → tính phí → mở rào
              không đọc được / trùng xe / không có lượt vào → giữ rào, màn hình báo, bảo vệ xử lý tay trên dashboard
 ```
+
+**Bảo mật ESP32-CAM (ký HMAC từng lệnh).** ESP32 chỉ chạy HTTP thường, ai cùng WiFi cũng nghe được, nên `CAM_KEY`
+**không bao giờ đi trên mạng**: server xin một nonce ngẫu nhiên dùng một lần (`/nonce`, sống 15 s), ký lệnh
+`HMAC-SHA256(CAM_KEY, "req|/capture?...&n=<nonce>")`; ESP32 kiểm chữ ký (so sánh thời gian hằng) rồi xóa nonce →
+gói bắt được không **phát lại** được, sửa một tham số là **sai chữ ký**. ESP32 ký ngược câu trả lời
+(`X-Sig` gồm SHA-256 của ảnh) → server bỏ ảnh của **camera giả** hoặc ảnh bị tráo giữa đường. Câu trả lời mang sẵn nonce
+cho lệnh kế tiếp (`X-Nonce`) nên quét liên tục không tốn thêm lượt hỏi. Firmware cũ (chưa nạp lại) báo lỗi
+"firmware cũ" trên trang Thiết bị; tạm thời có thể chạy server với `PLATE_CAM_LEGACY=1` (gửi khóa kiểu cũ — không an toàn).
 
 1. **Nạp firmware** `esp32_cam/esp32_cam.ino` (hướng dẫn ở đầu file): chép `secrets.example.h` thành `secrets.h` rồi điền WiFi và `CAM_KEY` (file này không lên git), xem IP trên Serial Monitor.
 2. **Mô hình**: train trong `D:\model_training` (`prepare_plates.py` → `train_plate.ipynb`), notebook tự chép

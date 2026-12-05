@@ -29,8 +29,6 @@ import statistics
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
@@ -51,13 +49,11 @@ WIN = "Thu bien so ESP32-CAM (q: thoat)"
 class LatestFrame:
     """Đọc luồng MJPEG ở luồng nền, chỉ giữ khung MỚI NHẤT -> hình không bị trễ dần khi nhận diện chậm hơn luồng."""
 
-    def __init__(self, url, key):
-        u = urllib.parse.urlparse(url if "://" in url else "http://" + url)
-        q = f"?key={urllib.parse.quote(key)}" if key else ""
-        self.src = f"{u.scheme}://{u.hostname}:81/stream{q}"
+    def __init__(self, cam):
+        self.src = cam.signed_url("/stream", port=81)    # URL ký HMAC + nonce dùng một lần (khóa không nằm trên URL)
         self.cap = cv2.VideoCapture(self.src)
         if not self.cap.isOpened():
-            raise SystemExit(f"Không mở được luồng {u.hostname}:81/stream — firmware mặc định TẮT stream "
+            raise SystemExit(f"Không mở được luồng :81/stream — firmware mặc định TẮT stream "
                              f"(đặt STREAM_ENABLED = true trong esp32_cam.ino rồi nạp lại), hoặc sai IP / khóa. "
                              f"Bỏ --stream để dùng chế độ bấm c mới chụp.")
         self.frame, self.seq, self.ok = None, 0, True
@@ -280,10 +276,7 @@ def main():
     motor = {}                                          # vị trí ESP32 trả về gần nhất: pos, in_pos, out_pos, enabled
 
     def motor_call(q, timeout=15.0):
-        if cam.cfg.get("key"):
-            q = {**q, "key": cam.cfg["key"]}
-        with urllib.request.urlopen(f"{url.rstrip('/')}/aim?{urllib.parse.urlencode(q)}", timeout=timeout) as r:
-            d = json.loads(r.read().decode() or "{}")
+        d = json.loads(cam.request("/aim", q, timeout=timeout).decode() or "{}")   # lệnh ký HMAC như server
         motor.update(d)
         if not d.get("enabled", 1):
             print("  (!) firmware đang TẮT động cơ: đặt STEPPER_ENABLED = true trong esp32_cam.ino rồi nạp lại")
@@ -376,7 +369,7 @@ def main():
             motor_call({}, timeout=3)                   # lấy vị trí động cơ để hiện trên màn
         except Exception:
             pass
-    stream = None if capture_only else LatestFrame(url, cam.cfg.get("key", ""))
+    stream = None if capture_only else LatestFrame(cam)
     if not capture_only:
         mode = f"LUỒNG :81 nhận diện liên tục (bấm c để chụp {n} ảnh như server)"
     elif manual:

@@ -1,16 +1,18 @@
 /*
  * ESP32-CAM (AI-Thinker, OV2640) — camera nhận diện biển số cho cả cổng vào và cổng ra.
  *
- * Server (pc_server) chủ động lấy ảnh khi Pi báo có xe ở cổng:
- *   GET http://<ip>/?key=CAM_KEY                   -> TRANG CÀI ĐẶT: lật ảnh, độ phân giải, chất lượng, độ sáng (lưu luôn)
- *   GET http://<ip>/capture?key=CAM_KEY            -> 1 ảnh JPEG (độ phân giải cao, đọc biển rõ)
- *   GET http://<ip>/status?key=CAM_KEY             -> JSON tình trạng + cài đặt hiện tại
- *   GET http://<ip>/control?key=CAM_KEY&flash=0..255  (đèn flash GPIO4; 0 = tắt; không lưu)
- *   GET http://<ip>/control?key=CAM_KEY&vflip=0|1&hmirror=0|1&size=sxga&quality=8&brightness=0&contrast=1&ae=0
+ * Server (pc_server) chủ động lấy ảnh khi Pi báo có xe ở cổng. MỌI LỆNH PHẢI KÝ HMAC-SHA256 bằng CAM_KEY kèm
+ * nonce dùng một lần (xem mục "bảo mật" bên dưới) — khóa không bao giờ đi trên mạng, gói bắt được không phát lại được:
+ *   GET http://<ip>/nonce                          -> {"nonce": ...} (không cần khóa)
+ *   GET http://<ip>/                               -> TRANG CÀI ĐẶT (nhập CAM_KEY trên trang, trình duyệt tự ký lệnh)
+ *   GET http://<ip>/capture?...&n=..&sig=..        -> 1 ảnh JPEG (độ phân giải cao, đọc biển rõ), có chữ ký X-Sig
+ *   GET http://<ip>/status?...                     -> JSON tình trạng + cài đặt hiện tại
+ *   GET http://<ip>/control?flash=0..255&...       (đèn flash GPIO4; 0 = tắt; không lưu)
+ *   GET http://<ip>/control?vflip=0|1&hmirror=0|1&size=sxga&quality=8&brightness=0&contrast=1&ae=0&...
  *       -> LƯU vào bộ nhớ ESP32 (khởi động lại vẫn giữ). reset=1 về mặc định. Đổi size thì ESP32 tự khởi động lại.
- *   GET http://<ip>/aim?key=CAM_KEY&gate=in|out    -> ĐỘNG CƠ BƯỚC xoay camera về cổng (chờ quay xong mới trả lời)
+ *   GET http://<ip>/aim?gate=in|out&...            -> ĐỘNG CƠ BƯỚC xoay camera về cổng (chờ quay xong mới trả lời)
  *       &steps=±N (nhích tay) | &set=in|out (lưu vị trí hiện tại làm vị trí cổng) | &zero=1 (đặt vị trí hiện tại = 0)
- *   GET http://<ip>:81/stream?key=CAM_KEY          -> luồng MJPEG để xem/căn camera — CHỈ khi STREAM_ENABLED = true
+ *   GET http://<ip>:81/stream?...                  -> luồng MJPEG để xem/căn camera — CHỈ khi STREAM_ENABLED = true
  *       (mặc định tắt: cổng 81 không mở, camera chỉ chụp khi được gọi /capture)
  *
  * Động cơ bước 28BYJ-48 + mạch ULN2003 (xoay camera giữa cổng vào và cổng ra):
@@ -30,10 +32,13 @@
 #include "esp_http_server.h"
 #include <Preferences.h>
 #include <WiFi.h>
+#include "esp_random.h"
+#include "mbedtls/md.h"
+#include "mbedtls/sha256.h"
 
 // ------------------------------------------------------------ cấu hình
 #include "secrets.h"   // WIFI_SSID, WIFI_PASS, CAM_KEY — chép secrets.example.h thành secrets.h rồi điền
-// Giá trị MẶC ĐỊNH (lần đầu chạy / sau reset=1). Đổi lúc chạy ở trang http://<ip>/?key=... -> lưu vào bộ nhớ ESP32.
+// Giá trị MẶC ĐỊNH (lần đầu chạy / sau reset=1). Đổi lúc chạy ở trang http://<ip> -> lưu vào bộ nhớ ESP32.
 // Độ phân giải: biển trên xe mô hình rất nhỏ -> SXGA (1280x1024); UXGA (1600x1200) nét hơn nhưng chụp chậm hơn
 const framesize_t FRAME_SIZE = FRAMESIZE_SXGA;
 const int JPEG_QUALITY = 8;                         // 4..63, càng nhỏ càng nét (ảnh càng nặng). <6 dễ thiếu bộ nhớ
@@ -84,6 +89,11 @@ httpd_handle_t web_httpd = NULL;
 httpd_handle_t stream_httpd = NULL;
 SemaphoreHandle_t cam_lock;   // /capture và /stream dùng chung cảm biến
 uint32_t captures = 0;
+// (khai báo ở đầu file: Arduino tự sinh nguyên mẫu hàm phía trên, cần thấy kiểu này trước)
+struct Auth {          // trạng thái xác thực của một yêu cầu (bộ đệm phải sống tới lúc gửi xong câu trả lời)
+  bool on = false;
+  char nonce[33] = "", next[33] = "", rsig[65] = "";
+};
 
 void set_flash(int level) { analogWrite(FLASH_GPIO_NUM, level); }
 
@@ -160,21 +170,139 @@ void stepper_begin() {
   aimed = motor_pos == in_pos ? "in" : motor_pos == out_pos ? "out" : "?";
 }
 
-// ------------------------------------------------------------ kiểm tra khóa
-bool authorized(httpd_req_t *req) {
-  if (strlen(CAM_KEY) == 0) return true;
-  char query[200], key[64];
-  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-      httpd_query_key_value(query, "key", key, sizeof(key)) == ESP_OK && strcmp(key, CAM_KEY) == 0)
-    return true;
+// ------------------------------------------------------------ bảo mật: nonce dùng một lần + chữ ký HMAC-SHA256
+// CAM_KEY KHÔNG BAO GIỜ đi trên mạng (HTTP thường, ai cùng WiFi cũng nghe được):
+//   1. Bên gọi lấy nonce:      GET /nonce            -> {"nonce":"<32 hex>"}   (ngẫu nhiên phần cứng, sống NONCE_TTL_MS)
+//   2. Ký lệnh rồi gửi:        GET /capture?_=1&n=<nonce>&sig=<hex>
+//        sig = HMAC-SHA256(CAM_KEY, "req|/capture?_=1&n=<nonce>")    (sig luôn là tham số CUỐI)
+//      ESP32 kiểm tra chữ ký (so sánh thời gian hằng) và xóa nonce -> gói bắt được không phát lại được.
+//   3. ESP32 ký lại câu trả lời: header X-Nonce = nonce mới cho lệnh kế tiếp (đỡ một lượt hỏi /nonce),
+//        X-Sig = HMAC-SHA256(CAM_KEY, "resp|<nonce cũ>|<nonce mới>|<sha256 hex của nội dung>")
+//      -> server biết ảnh đúng là của camera này, không bị camera giả / kẻ đứng giữa tráo ảnh.
+// CAM_KEY = "" thì bỏ kiểm tra (chỉ để thử nghiệm).
+const uint32_t NONCE_TTL_MS = 15000;
+const int NONCE_SLOTS = 8;
+struct Nonce { char v[33]; uint32_t t; bool live; };
+Nonce nonces[NONCE_SLOTS];
+SemaphoreHandle_t auth_lock;
+
+
+void to_hex(const uint8_t *b, size_t n, char *out) {
+  static const char *H = "0123456789abcdef";
+  for (size_t i = 0; i < n; i++) { out[2 * i] = H[b[i] >> 4]; out[2 * i + 1] = H[b[i] & 15]; }
+  out[2 * n] = 0;
+}
+
+void hmac_hex(const char *msg, size_t len, char out[65]) {
+  uint8_t mac[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)CAM_KEY, strlen(CAM_KEY),
+                  (const uint8_t *)msg, len, mac);
+  to_hex(mac, 32, out);
+}
+
+bool same(const char *a, const char *b, size_t n) {   // so sánh thời gian hằng: không lộ chữ ký qua thời gian phản hồi
+  uint8_t d = 0;
+  for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i];
+  return d == 0;
+}
+
+void new_nonce(char out[33]) {
+  xSemaphoreTake(auth_lock, portMAX_DELAY);
+  int slot = -1, oldest = 0;
+  for (int i = 0; i < NONCE_SLOTS; i++) {
+    if (!nonces[i].live || millis() - nonces[i].t > NONCE_TTL_MS) { slot = i; break; }
+    if (nonces[i].t < nonces[oldest].t) oldest = i;
+  }
+  if (slot < 0) slot = oldest;
+  uint8_t r[16];
+  esp_fill_random(r, sizeof(r));
+  to_hex(r, sizeof(r), nonces[slot].v);
+  nonces[slot].t = millis();
+  nonces[slot].live = true;
+  strcpy(out, nonces[slot].v);
+  xSemaphoreGive(auth_lock);
+}
+
+bool use_nonce(const char *n) {   // đúng nonce còn sống thì xóa luôn (mỗi nonce chỉ dùng được một lần)
+  bool ok = false;
+  xSemaphoreTake(auth_lock, portMAX_DELAY);
+  for (int i = 0; i < NONCE_SLOTS; i++) {
+    if (nonces[i].live && millis() - nonces[i].t <= NONCE_TTL_MS && strcmp(nonces[i].v, n) == 0) {
+      nonces[i].live = false;
+      ok = true;
+      break;
+    }
+  }
+  xSemaphoreGive(auth_lock);
+  return ok;
+}
+
+bool deny(httpd_req_t *req, const char *why) {
+  Serial.printf("[bao mat] tu choi %s: %s\n", req->uri, why);
   httpd_resp_set_status(req, "401 Unauthorized");
-  httpd_resp_sendstr(req, "sai khoa");
+  httpd_resp_sendstr(req, why);
   return false;
+}
+
+// true = yêu cầu hợp lệ (tự trả 401 nếu không). Tham số khác của lệnh vẫn đọc như cũ bằng httpd_query_key_value.
+bool authorized(httpd_req_t *req, Auth &a) {
+  a.on = strlen(CAM_KEY) > 0;
+  if (!a.on) return true;
+  char q[400];
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) return deny(req, "thieu chu ky");
+  char *s = strstr(q, "&sig=");
+  if (!s || strlen(s + 5) != 64) return deny(req, "thieu chu ky");
+  *s = 0;                                   // q giờ là phần đã được ký (không gồm &sig=...)
+  const char *sig = s + 5;
+  if (httpd_query_key_value(q, "n", a.nonce, sizeof(a.nonce)) != ESP_OK || strlen(a.nonce) != 32)
+    return deny(req, "thieu nonce");
+  size_t plen = strcspn(req->uri, "?");
+  char msg[480];
+  int n = snprintf(msg, sizeof(msg), "req|%.*s?%s", (int)plen, req->uri, q);
+  if (n <= 0 || n >= (int)sizeof(msg)) return deny(req, "yeu cau qua dai");
+  char want[65];
+  hmac_hex(msg, n, want);
+  if (!same(want, sig, 64)) return deny(req, "sai chu ky");
+  if (!use_nonce(a.nonce)) return deny(req, "nonce het han hoac da dung");   // chống phát lại
+  new_nonce(a.next);
+  return true;
+}
+
+// gửi câu trả lời kèm chữ ký (và nonce cho lệnh kế tiếp)
+esp_err_t send_signed(httpd_req_t *req, Auth &a, const char *type, const uint8_t *body, size_t len) {
+  httpd_resp_set_type(req, type);
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  if (a.on) {
+    uint8_t h[32];
+    char hh[65], msg[160];
+    mbedtls_sha256(body, len, h, 0);
+    to_hex(h, 32, hh);
+    int n = snprintf(msg, sizeof(msg), "resp|%s|%s|%s", a.nonce, a.next, hh);
+    hmac_hex(msg, n, a.rsig);
+    httpd_resp_set_hdr(req, "X-Nonce", a.next);
+    httpd_resp_set_hdr(req, "X-Sig", a.rsig);
+  }
+  return httpd_resp_send(req, (const char *)body, len);
+}
+
+esp_err_t send_signed_str(httpd_req_t *req, Auth &a, const char *type, const char *s) {
+  return send_signed(req, a, type, (const uint8_t *)s, strlen(s));
+}
+
+// ------------------------------------------------------------ /nonce (không cần khóa: nonce một mình vô dụng)
+esp_err_t nonce_handler(httpd_req_t *req) {
+  char n[33], json[64];
+  new_nonce(n);
+  snprintf(json, sizeof(json), "{\"nonce\":\"%s\",\"ttl_ms\":%lu}", n, (unsigned long)NONCE_TTL_MS);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, json);
 }
 
 // ------------------------------------------------------------ /capture
 esp_err_t capture_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
+  Auth a;
+  if (!authorized(req, a)) return ESP_OK;
   xSemaphoreTake(cam_lock, portMAX_DELAY);
   if (FLASH_ON_CAPTURE) { set_flash(FLASH_LEVEL); delay(120); }
   // bỏ 1 khung cũ trong bộ đệm để ảnh là khoảnh khắc hiện tại (xe đang ở cổng)
@@ -187,9 +315,7 @@ esp_err_t capture_handler(httpd_req_t *req) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
-  httpd_resp_set_type(req, "image/jpeg");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+  esp_err_t res = send_signed(req, a, "image/jpeg", fb->buf, fb->len);
   esp_camera_fb_return(fb);
   xSemaphoreGive(cam_lock);
   captures++;
@@ -198,7 +324,8 @@ esp_err_t capture_handler(httpd_req_t *req) {
 
 // ------------------------------------------------------------ /status, /control
 esp_err_t status_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
+  Auth a;
+  if (!authorized(req, a)) return ESP_OK;
   char json[400];
   snprintf(json, sizeof(json),
            "{\"size\":\"%s\",\"quality\":%d,\"vflip\":%d,\"hmirror\":%d,\"brightness\":%d,\"contrast\":%d,"
@@ -207,13 +334,13 @@ esp_err_t status_handler(httpd_req_t *req) {
            size_name(cfg.size), cfg.quality, cfg.vflip, cfg.hmirror, cfg.brightness, cfg.contrast, cfg.ae,
            STEPPER_ENABLED, aimed, motor_pos, in_pos, out_pos,
            WiFi.RSSI(), millis() / 1000, (unsigned long)captures, ESP.getFreeHeap(), ESP.getFreePsram());
-  httpd_resp_set_type(req, "application/json");
-  return httpd_resp_sendstr(req, json);
+  return send_signed_str(req, a, "application/json", json);
 }
 
 esp_err_t control_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
-  char query[200], val[16];
+  Auth a;
+  if (!authorized(req, a)) return ESP_OK;
+  char query[400], val[16];
   bool changed = false, restart = false;
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
     auto get = [&](const char *k) { return httpd_query_key_value(query, k, val, sizeof(val)) == ESP_OK; };
@@ -239,15 +366,16 @@ esp_err_t control_handler(httpd_req_t *req) {
     apply_sensor();
     xSemaphoreGive(cam_lock);
   }
-  httpd_resp_sendstr(req, restart ? "ok, dang khoi dong lai" : "ok");
+  send_signed_str(req, a, "text/plain", restart ? "ok, dang khoi dong lai" : "ok");
   if (restart) { delay(300); ESP.restart(); }   // bộ đệm ảnh cấp theo độ phân giải -> phải khởi động lại
   return ESP_OK;
 }
 
 // ------------------------------------------------------------ /aim: xoay camera về cổng
 esp_err_t aim_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
-  char query[200], val[16];
+  Auth a;
+  if (!authorized(req, a)) return ESP_OK;
+  char query[400], val[16];
   int moved = 0;
   uint32_t t0 = millis();
   if (STEPPER_ENABLED && httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
@@ -271,8 +399,7 @@ esp_err_t aim_handler(httpd_req_t *req) {
   char json[160];
   snprintf(json, sizeof(json), "{\"enabled\":%d,\"gate\":\"%s\",\"pos\":%d,\"in_pos\":%d,\"out_pos\":%d,\"moved\":%d,\"ms\":%lu}",
            STEPPER_ENABLED, aimed, motor_pos, in_pos, out_pos, moved, (unsigned long)(millis() - t0));
-  httpd_resp_set_type(req, "application/json");
-  return httpd_resp_sendstr(req, json);
+  return send_signed_str(req, a, "application/json", json);
 }
 
 // ------------------------------------------------------------ / trang cài đặt
@@ -300,23 +427,41 @@ select{background:#333}label{min-width:100px}#st{color:#9c9;font-size:13px;white
 <button style="background:#36c" onclick="a('set=out')">Lưu chỗ này = cổng RA</button></div>
 <div class="g"><button onclick="c('flash',80)">Flash bật</button><button onclick="c('flash',0)">Flash tắt</button>
 <button style="background:#a33" onclick="confirm('Về cài đặt mặc định?')&&c('reset',1)">Mặc định</button></div><div id="st"></div>
-<script>const K=encodeURIComponent(new URLSearchParams(location.search).get('key')||'');let S={};
+<div class="g"><label>CAM_KEY</label><input id="key" type="password" autocomplete="off"
+style="padding:8px;border-radius:6px;border:0;min-width:180px"><button onclick="setKey()">Dùng khóa</button></div>
+<script>/* Mọi lệnh được KÝ ngay trên trình duyệt (HMAC-SHA256 + nonce dùng một lần): khóa không đi qua mạng. */
+function sha256(m){const K=[],H=[];for(let n=2,c=0;c<64;n++){let p=1;for(let d=2;d*d<=n;d++)if(n%d==0){p=0;break}
+if(p){if(c<8)H[c]=Math.pow(n,.5)%1*4294967296|0;K[c++]=Math.pow(n,1/3)%1*4294967296|0}}
+const l=m.length,W=new Int32Array((((l+8)>>6)<<4)+16);for(let i=0;i<l;i++)W[i>>2]|=m[i]<<(24-i%4*8);
+W[l>>2]|=128<<(24-l%4*8);W[W.length-1]=l*8;let h=H.slice();const w=new Int32Array(64),r=(x,s)=>x>>>s|x<<(32-s);
+for(let j=0;j<W.length;j+=16){let[a,b,c,d,e,f,g,k]=h;for(let i=0;i<64;i++){if(i<16)w[i]=W[j+i];else{const x=w[i-15],y=w[i-2];
+w[i]=(r(x,7)^r(x,18)^x>>>3)+w[i-16]+(r(y,17)^r(y,19)^y>>>10)+w[i-7]|0}
+const t1=k+(r(e,6)^r(e,11)^r(e,25))+(e&f^~e&g)+K[i]+w[i]|0,t2=(r(a,2)^r(a,13)^r(a,22))+(a&b^a&c^b&c)|0;
+k=g;g=f;f=e;e=d+t1|0;d=c;c=b;b=a;a=t1+t2|0}h=[a,b,c,d,e,f,g,k].map((v,i)=>v+h[i]|0)}
+const o=new Uint8Array(32);h.forEach((v,i)=>{o[i*4]=v>>>24;o[i*4+1]=v>>>16;o[i*4+2]=v>>>8;o[i*4+3]=v});return o}
+function hmac(key,msg){const E=new TextEncoder();let k=E.encode(key);if(k.length>64)k=sha256(k);const m=E.encode(msg),
+i=new Uint8Array(64+m.length),o=new Uint8Array(96);for(let j=0;j<64;j++){i[j]=(k[j]||0)^54;o[j]=(k[j]||0)^92}
+i.set(m,64);o.set(sha256(i),64);return[...sha256(o)].map(b=>b.toString(16).padStart(2,'0')).join('')}
+let K=sessionStorage.getItem('k')||'',S={};document.getElementById('key').value=K;
+function setKey(){K=document.getElementById('key').value;sessionStorage.setItem('k',K);load().then(snap)}
+async function signed(p,q){const n=(await(await fetch('/nonce')).json()).nonce,s=(q?q+'&':'')+'n='+n;
+return p+'?'+s+'&sig='+hmac(K,'req|'+p+'?'+s)}
 ['brightness','contrast','ae'].forEach(id=>{for(let v=-2;v<=2;v++)document.getElementById(id).add(new Option(v,v))});
-function snap(){document.getElementById('v').src='/capture?key='+K+'&_='+Date.now()}
-async function load(){S=await(await fetch('/status?key='+K)).json();
+async function snap(){document.getElementById('v').src=await signed('/capture','_='+Date.now())}
+async function load(){const r=await fetch(await signed('/status',''));
+if(!r.ok){document.getElementById('st').textContent='Chưa nhập khóa hoặc khóa sai ('+await r.text()+')';return}S=await r.json();
 ['size','quality','brightness','contrast','ae'].forEach(k=>{const e=document.getElementById(k);
 if(![...e.options].some(o=>o.value==S[k]))e.add(new Option(S[k],S[k]));e.value=S[k]});
 document.getElementById('st').textContent=JSON.stringify(S);
 document.getElementById('pos').textContent=S.stepper?'(vị trí '+S.pos+', vào='+S.in_pos+', ra='+S.out_pos+', đang nhìn: '+S.gate+')':'(đang tắt)'}
-async function a(q){document.getElementById('pos').textContent='(đang quay...)';await fetch('/aim?key='+K+'&'+q);await load();snap()}
-async function c(k,v){const r=await(await fetch('/control?key='+K+'&'+k+'='+v)).text();
+async function a(q){document.getElementById('pos').textContent='(đang quay...)';await fetch(await signed('/aim',q));await load();snap()}
+async function c(k,v){const r=await(await fetch(await signed('/control',k+'='+v))).text();
 if(r.includes('khoi dong')){document.getElementById('st').textContent='Đang khởi động lại...';setTimeout(()=>location.reload(),7000);return}
 await load();setTimeout(snap,400)}
 function t(k){c(k,S[k]?0:1)}
 load().then(snap)</script></body></html>)HTML";
 
-esp_err_t index_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
+esp_err_t index_handler(httpd_req_t *req) {   // trang không chứa bí mật; mọi lệnh trên trang đều phải ký
   httpd_resp_set_type(req, "text/html; charset=utf-8");
   return httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
 }
@@ -324,7 +469,8 @@ esp_err_t index_handler(httpd_req_t *req) {
 // ------------------------------------------------------------ :81/stream (xem trực tiếp để căn camera)
 #define BOUNDARY "frame"
 esp_err_t stream_handler(httpd_req_t *req) {
-  if (!authorized(req)) return ESP_OK;
+  Auth a;
+  if (!authorized(req, a)) return ESP_OK;
   httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=" BOUNDARY);
   char head[80];
   while (true) {
@@ -354,12 +500,14 @@ void start_servers() {
   httpd_uri_t cap = {"/capture", HTTP_GET, capture_handler, NULL};
   httpd_uri_t st = {"/status", HTTP_GET, status_handler, NULL};
   httpd_uri_t ctl = {"/control", HTTP_GET, control_handler, NULL};
+  httpd_uri_t non = {"/nonce", HTTP_GET, nonce_handler, NULL};
   if (httpd_start(&web_httpd, &hc) == ESP_OK) {
     httpd_register_uri_handler(web_httpd, &idx);
     httpd_register_uri_handler(web_httpd, &aim);
     httpd_register_uri_handler(web_httpd, &cap);
     httpd_register_uri_handler(web_httpd, &st);
     httpd_register_uri_handler(web_httpd, &ctl);
+    httpd_register_uri_handler(web_httpd, &non);
   }
   if (!STREAM_ENABLED) return;   // không mở cổng 81
   hc.server_port = 81;
@@ -374,6 +522,7 @@ void setup() {
   pinMode(FLASH_GPIO_NUM, OUTPUT);
   set_flash(0);
   cam_lock = xSemaphoreCreateMutex();
+  auth_lock = xSemaphoreCreateMutex();
   prefs.begin("cam", false);
   load_settings();
   if (STEPPER_ENABLED) stepper_begin();
@@ -429,9 +578,11 @@ void setup() {
   }
   String ip = WiFi.localIP().toString();
   Serial.printf("\nIP: http://%s\n", ip.c_str());
-  if (STREAM_ENABLED) Serial.printf("Stream: http://%s:81/stream?key=<CAM_KEY>\n", ip.c_str());
+  if (STREAM_ENABLED) Serial.printf("Stream: http://%s:81/stream (lenh phai ky HMAC)\n", ip.c_str());
   else Serial.println("Stream: TAT (STREAM_ENABLED = false) - chi chup khi duoc goi /capture");
-  Serial.printf("Trang cai dat: http://%s/?key=<CAM_KEY>\n", ip.c_str());
+  Serial.printf("Trang cai dat: http://%s  (nhap CAM_KEY tren trang; khoa KHONG gui qua mang)\n", ip.c_str());
+  if (strlen(CAM_KEY) == 0) Serial.println("CANH BAO: CAM_KEY rong -> KHONG kiem tra chu ky, ai cung dieu khien duoc camera");
+  else if (strlen(CAM_KEY) < 16) Serial.println("CANH BAO: CAM_KEY ngan hon 16 ky tu -> de bi do");
   start_servers();
 }
 

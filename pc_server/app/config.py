@@ -57,6 +57,9 @@ PI_MAX_PENDING = 4                                     # số kết nối đang 
 # --- Cổng chạy (python run.py) ---
 HTTP_HOST = _env("HTTP_HOST", "127.0.0.1")  # HTTP thường: chỉ máy này (dashboard, mock Pi)
 HTTP_PORT = int(_env("HTTP_PORT", "8000"))
+# máy khác vào cổng HTTP (nếu HTTP_HOST mở ra LAN) bị chuyển sang HTTPS; localhost vẫn dùng http
+WEB_FORCE_HTTPS = _env("WEB_FORCE_HTTPS", "1") == "1"
+API_DOCS = _env("API_DOCS", "0") == "1"          # 1 = bật /docs (tài liệu API tự sinh) khi phát triển
 TLS_HOST = _env("TLS_HOST", "0.0.0.0")      # HTTPS/WSS: cho Raspberry Pi và các máy khác trong LAN
 TLS_PORT = int(_env("TLS_PORT", "8443"))
 TLS_DIR = DATA_DIR / "tls"
@@ -84,6 +87,8 @@ CONFIRM_FRAMES = int(_env("CONFIRM_FRAMES", "3"))   # số khung liên tiếp đ
 # URL/khóa ban đầu; sau đó chỉnh trên trang Thiết bị (lưu ở data/plate_cam.json)
 PLATE_CAM_URL = _env("PLATE_CAM_URL", "")          # http://<ip-esp32>  | thư mục ảnh để chạy thử | rỗng = tắt
 PLATE_CAM_KEY = _env("PLATE_CAM_KEY", "")          # khớp CAM_KEY trong firmware esp32_cam
+# 1 = tạm gửi CAM_KEY trên URL (?key=) cho firmware ESP32 CŨ chưa có ký HMAC. KHÔNG an toàn — nạp firmware mới rồi bỏ
+PLATE_CAM_LEGACY = _env("PLATE_CAM_LEGACY", "0") == "1"
 PLATE_DET_MODEL = Path(_env("PLATE_DET_MODEL", str(BASE_DIR / "models" / "plate_det.pt")))
 PLATE_OCR_MODEL = Path(_env("PLATE_OCR_MODEL", str(BASE_DIR / "models" / "plate_ocr.pt")))
 PLATE_DET_CONF = float(_env("PLATE_DET_CONF", "0.35"))

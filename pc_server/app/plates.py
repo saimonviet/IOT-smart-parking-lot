@@ -8,10 +8,13 @@ Luồng xử lý khi Pi báo "có xe ở cổng":
 
 Mô hình huấn luyện trong D:/model_training (xem train_plate.ipynb), xuất ra pc_server/models/.
 """
+import hashlib
+import hmac
 import json
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -135,12 +138,28 @@ def set_ai(cfg):
 
 
 # ============================================================ nguồn ảnh
+class CamAuthError(RuntimeError):
+    """ESP32 từ chối lệnh, hoặc câu trả lời không mang chữ ký hợp lệ (camera giả / bị chèn giữa đường)."""
+
+
+_HEX32 = re.compile(r"^[0-9a-f]{32}$")
+
+
 class PlateCamera:
-    """Lấy ảnh theo yêu cầu từ ESP32-CAM (không giữ luồng MJPEG liên tục -> ESP32 mát và ổn định hơn)."""
+    """Lấy ảnh theo yêu cầu từ ESP32-CAM (không giữ luồng MJPEG liên tục -> ESP32 mát và ổn định hơn).
+
+    Bảo mật (khớp esp32_cam.ino): mọi lệnh ký HMAC-SHA256(CAM_KEY, "req|<đường dẫn>?<tham số>&n=<nonce>"),
+    nonce lấy từ /nonce hoặc header X-Nonce của câu trả lời trước, mỗi nonce dùng một lần. Câu trả lời phải mang
+    X-Sig = HMAC(CAM_KEY, "resp|<nonce>|<nonce mới>|<sha256 nội dung>") — sai là bỏ (có thể là camera giả).
+    CAM_KEY không bao giờ nằm trên URL. PLATE_CAM_LEGACY=1: tạm dùng kiểu cũ ?key= cho firmware chưa nạp lại."""
+
+    NONCE_REUSE_S = 10   # ESP32 giữ nonce 15 s; dùng nonce nhận kèm câu trả lời trước nếu còn trong 10 s
 
     def __init__(self):
         self.cfg = load_cam()
         self.lock = threading.Lock()
+        self._auth_lock = threading.RLock()
+        self._next = None    # (nonce, thời điểm) nhận kèm câu trả lời trước
         self.last_ok = 0.0
         self.error = ""
         self.last_frame = None
@@ -150,6 +169,85 @@ class PlateCamera:
         self.cfg = cfg
         self.error = ""
         self._files = []
+        self._next = None
+
+    # ------------------------------------------------ gọi ESP32 có ký HMAC
+    def _base(self, port=None):
+        u = urllib.parse.urlparse((self.cfg.get("url") or "").strip())
+        host = u.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        p = port or u.port
+        return f"{u.scheme}://{host}{f':{p}' if p else ''}"
+
+    def _key(self):
+        return str(self.cfg.get("key") or "")
+
+    @staticmethod
+    def _mac(key, msg):
+        return hmac.new(key.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+    def _nonce(self, timeout):
+        n = self._next
+        self._next = None
+        if n and time.time() - n[1] < self.NONCE_REUSE_S:
+            return n[0]
+        try:
+            with urllib.request.urlopen(f"{self._base()}/nonce", timeout=timeout) as r:
+                v = json.loads(r.read().decode() or "{}").get("nonce", "")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise CamAuthError("ESP32 đang chạy firmware cũ (chưa có ký HMAC) — nạp lại esp32_cam.ino, "
+                                   "hoặc tạm chạy server với PLATE_CAM_LEGACY=1") from None
+            raise
+        if not _HEX32.match(v):
+            raise CamAuthError("ESP32 trả nonce không hợp lệ")
+        return v
+
+    def _signed_query(self, path, params, nonce):
+        q = urllib.parse.urlencode([*params, ("n", nonce)])
+        return f"{q}&sig={self._mac(self._key(), f'req|{path}?{q}')}"
+
+    def signed_url(self, path, params=None, port=None, timeout=2.0):
+        """URL đã ký cho lệnh không kiểm được chữ ký trả về (luồng MJPEG :81/stream)."""
+        params = list((params or {}).items())
+        key = self._key()
+        if not key:
+            q = urllib.parse.urlencode(params)
+        elif config.PLATE_CAM_LEGACY:
+            q = urllib.parse.urlencode([*params, ("key", key)])
+        else:
+            with self._auth_lock:
+                q = self._signed_query(path, params, self._nonce(timeout))
+        return f"{self._base(port)}{path}?{q}"
+
+    def request(self, path, params=None, timeout=2.0):
+        """Gọi một lệnh của ESP32 (/capture, /aim, /control, /status), trả về nội dung đã kiểm chữ ký."""
+        params = list((params or {}).items())
+        key = self._key()
+        if not key or config.PLATE_CAM_LEGACY:
+            q = urllib.parse.urlencode([*params, *([("key", key)] if key else [])])
+            with urllib.request.urlopen(f"{self._base()}{path}?{q}", timeout=timeout) as r:
+                return r.read()
+        with self._auth_lock:
+            for attempt in (0, 1):
+                nonce = self._nonce(timeout)
+                url = f"{self._base()}{path}?{self._signed_query(path, params, nonce)}"
+                try:
+                    with urllib.request.urlopen(url, timeout=timeout) as r:
+                        body, nxt, rsig = r.read(), r.headers.get("X-Nonce", ""), r.headers.get("X-Sig", "")
+                except urllib.error.HTTPError as e:
+                    why = e.read().decode(errors="replace")[:80]
+                    if e.code == 401 and "nonce" in why and attempt == 0:
+                        continue      # nonce vừa hết hạn / bị thay -> lấy nonce mới, thử lại một lần
+                    raise CamAuthError(f"ESP32 từ chối lệnh {path}: {why or e.code} (kiểm tra CAM_KEY)") from None
+                want = self._mac(key, f"resp|{nonce}|{nxt}|{hashlib.sha256(body).hexdigest()}")
+                if not hmac.compare_digest(want, rsig):
+                    raise CamAuthError(f"Câu trả lời {path} không có chữ ký hợp lệ — có thể là camera giả "
+                                       "hoặc bị chèn giữa đường, đã bỏ")
+                if _HEX32.match(nxt):
+                    self._next = (nxt, time.time())
+                return body
 
     def online(self):
         return time.time() - self.last_ok < 30
@@ -172,13 +270,12 @@ class PlateCamera:
 
     def _grab_http(self, url, timeout):
         base = url.rstrip("/")
-        path = "" if base.endswith((".jpg", ".jpeg")) or "/capture" in base else "/capture"
-        q = {"_": str(int(time.time() * 1000))}
-        if self.cfg.get("key"):
-            q["key"] = self.cfg["key"]
-        full = f"{base}{path}{'&' if '?' in base else '?'}{urllib.parse.urlencode(q)}"
-        with urllib.request.urlopen(full, timeout=timeout) as r:
-            data = r.read()
+        if base.endswith((".jpg", ".jpeg")) or "/capture" in base:   # nguồn ảnh khác (không phải firmware này)
+            q = urllib.parse.urlencode({"_": str(int(time.time() * 1000))})
+            with urllib.request.urlopen(f"{base}{'&' if '?' in base else '?'}{q}", timeout=timeout) as r:
+                data = r.read()
+        else:
+            data = self.request("/capture", {"_": str(int(time.time() * 1000))}, timeout=timeout)
         return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
 
     def set_flash(self, level):
@@ -186,12 +283,8 @@ class PlateCamera:
         url = (self.cfg.get("url") or "").strip()
         if not url.startswith("http"):
             return False
-        q = {"flash": int(max(0, min(255, level)))}
-        if self.cfg.get("key"):
-            q["key"] = self.cfg["key"]
         try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/control?{urllib.parse.urlencode(q)}", timeout=1.0) as r:
-                r.read()
+            self.request("/control", {"flash": int(max(0, min(255, level)))}, timeout=1.0)
             return True
         except Exception:
             return False
@@ -201,12 +294,8 @@ class PlateCamera:
         url = (self.cfg.get("url") or "").strip()
         if not url.startswith("http"):
             return {"moved": 0, "ms": 0}   # nguồn ảnh/thư mục chạy thử: không có động cơ
-        q = {"gate": gate}
-        if self.cfg.get("key"):
-            q["key"] = self.cfg["key"]
         try:
-            with urllib.request.urlopen(f"{url.rstrip('/')}/aim?{urllib.parse.urlencode(q)}", timeout=timeout) as r:
-                return json.loads(r.read().decode() or "{}")
+            return json.loads(self.request("/aim", {"gate": gate}, timeout=timeout).decode() or "{}")
         except Exception as e:
             self.error = f"không xoay được camera: {e}"
             return None

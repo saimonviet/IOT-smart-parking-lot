@@ -205,7 +205,61 @@ async def lifespan(app):
     source.stop()
 
 
-app = FastAPI(title="Smart Parking", lifespan=lifespan)
+# tài liệu API tự sinh (/docs) lộ toàn bộ danh sách API -> chỉ bật khi đặt API_DOCS=1 (lúc phát triển)
+_docs = config.API_DOCS
+app = FastAPI(title="Smart Parking", lifespan=lifespan, docs_url="/docs" if _docs else None,
+              redoc_url=None, openapi_url="/openapi.json" if _docs else None)
+
+# Header bảo mật cho mọi trang/API: chặn nhúng trang vào iframe (clickjacking), chặn đoán kiểu file, không gửi URL
+# (có token ảnh/stream) sang trang khác qua Referer, chỉ cho chạy script của chính server (CSP), API không lưu cache.
+SECURITY_HEADERS = [
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+    (b"content-security-policy",
+     b"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+     b"font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
+     b"frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"),
+]
+
+
+class SecurityMiddleware:
+    """ASGI thuần (không đệm nội dung -> luồng MJPEG vẫn chạy):
+    - máy KHÁC truy cập bằng http:// (khi HTTP_HOST mở ra mạng) -> chuyển hẳn sang https://<host>:TLS_PORT
+      (mật khẩu, token không đi dạng chữ rõ trong LAN). Máy này (localhost) vẫn dùng http được.
+    - gắn SECURITY_HEADERS vào mọi câu trả lời."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        client = (scope.get("client") or ("", 0))[0]
+        if config.WEB_FORCE_HTTPS and scope.get("scheme") == "http" and not _is_loopback(client):
+            host = dict(scope.get("headers") or []).get(b"host", b"").decode().rsplit(":", 1)[0] or "localhost"
+            qs = scope.get("query_string", b"").decode()
+            loc = f"https://{host}:{config.TLS_PORT}{scope.get('path', '/')}{'?' + qs if qs else ''}"
+            await send({"type": "http.response.start", "status": 308,
+                        "headers": [(b"location", loc.encode()), (b"content-length", b"0"), *SECURITY_HEADERS]})
+            return await send({"type": "http.response.body", "body": b""})
+        is_api = scope.get("path", "").startswith("/api/")
+
+        async def send_wrapped(msg):
+            if msg["type"] == "http.response.start":
+                headers = list(msg.get("headers") or [])
+                have = {k.lower() for k, _ in headers}
+                headers += [h for h in SECURITY_HEADERS if h[0] not in have]
+                if is_api and b"cache-control" not in have:
+                    headers.append((b"cache-control", b"no-store"))
+                msg = {**msg, "headers": headers}
+            await send(msg)
+
+        await self.app(scope, receive, send_wrapped)
+
+
+app.add_middleware(SecurityMiddleware)
 
 
 # ----------------------------------------------------------------- auth
