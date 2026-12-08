@@ -84,6 +84,25 @@ Lưu ý:
 
 Hình và bảng kết quả lưu trong `results/`.
 
+## Bốn notebook chia việc cho nhóm (8 mô hình)
+
+Sinh lại bằng `python make_team_notebooks.py` (sửa mã trong file .py này, không sửa thẳng .ipynb).
+
+| Notebook | Mô hình | Kết quả ghi vào |
+|---|---|---|
+| `nb1_bienso_yolo.ipynb` | YOLO11n, YOLO11s, YOLO26n — cùng quy trình, so sánh trên tập test | `results/team/nb1_bienso_yolo/` (`so_sanh_yolo.csv`, `plate_det.pt`) |
+| `nb2_otrong_mobilenet.ipynb` | MobileNetV3-Small, MobileNetV3-Large | `results/team/nb2_otrong_mobilenet/<mô hình>/` |
+| `nb3_otrong_efficientnet_resnet.ipynb` | EfficientNet-B0, ResNet18 | `results/team/nb3_otrong_efficientnet_resnet/<mô hình>/` |
+| `nb4_bienso_crnn.ipynb` | CRNN-CTC (đánh giá toàn quy trình bằng YOLO của nb1) | `results/team/nb4_bienso_crnn/` |
+
+- mAlexNet không đưa vào (F1 thấp nhất khi sàng lọc).
+- nb2/nb3 dùng cùng quy trình (Optuna 8 thử nghiệm → huấn luyện cuối 15 epoch, EMA → đánh giá test + CNRPark A/B);
+  chạy xong cả hai thì `results/team/so_sanh_4_mo_hinh_o_trong.csv` có đủ 4 mô hình.
+- Notebook **không** ghi đè mô hình của server; đặt `$env:EXPORT_TO_SERVER="1"` nếu muốn chép kết quả sang `pc_server/models`.
+- Chạy thử toàn bộ trong vài phút: `$env:SMOKE="1"` (ghi vào `results/_smoke/`, số liệu không có ý nghĩa).
+- Thời gian ước tính trên RTX 3050 Ti 4 GB: nb1 ~13–14 giờ (YOLO11s chậm nhất), nb2 + nb3 ~2–3 giờ, nb4 ~1 giờ.
+  Windows: notebook ô trống dùng ít worker nạp dữ liệu (mỗi worker ~650 MB RAM).
+
 ## Dùng mô hình trong server
 
 ```powershell
