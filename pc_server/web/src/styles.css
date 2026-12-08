@@ -435,3 +435,13 @@ td.actions .icon-btn { display: inline-grid; }
 @media (max-width: 1100px) { .pay-card { grid-template-columns: 1fr; justify-items: start; } .grid-2 { grid-template-columns: 1fr; } }
 .pay-alert { border-color: #f59e0b88; box-shadow: 0 0 0 1px #f59e0b44, 0 10px 30px #0004; }
 .empty.small { padding: 18px; }
+
+/* camera cổng ở trang thu phí */
+.gatecam-alert { border-color: #f59e0b88; box-shadow: 0 0 0 3px #f59e0b22; }
+.gatecam-banner { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 12px; border-radius: 12px;
+  background: #f59e0b1a; border: 1px solid #f59e0b66; color: #fcd34d; font-weight: 600; }
+.gatecam-banner svg { flex: none; animation: pulse 1.2s ease-in-out infinite; }
+.gatecam-view { position: relative; min-height: 240px; }
+.gatecam-view img { display: block; width: 100%; max-height: 480px; object-fit: contain; background: #000; border-radius: 12px; border: 1px solid var(--card-b); }
+.gatecam-view .cam-off { position: relative; min-height: 240px; border: 1px dashed var(--card-b); border-radius: 12px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }

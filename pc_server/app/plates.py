@@ -1,7 +1,8 @@
 """Nhận diện biển số xe (ALPR) bằng một ESP32-CAM nhìn cả cổng vào và cổng ra.
 
 Luồng xử lý khi Pi báo "có xe ở cổng":
-  1. Chụp vài ảnh JPEG từ ESP32-CAM (http://<ip>/capture) trong khoảng thời gian cho phép.
+  1. Mở luồng MJPEG của ESP32-CAM (http://<ip>:81/stream) — camera đặt cố định ở chỗ quét biển, không xoay —
+     lấy lần lượt từng khung mới (luồng lỗi thì chụp từng ảnh qua /capture). Quét xong thì đóng luồng.
   2. Cắt vùng ảnh của cổng đó (ROI cổng vào / cổng ra trong data/plate_cam.json) — một camera nhìn cả hai làn.
   3. Phát hiện biển số (YOLO, models/plate_det.pt) -> cắt biển -> đọc ký tự (CRNN-CTC, models/plate_ocr.pt).
   4. Chuẩn hóa theo định dạng biển Việt Nam, bỏ phiếu giữa các ảnh, lưu ảnh làm bằng chứng.
@@ -14,6 +15,7 @@ import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,11 +93,10 @@ CAM_PATH = config.DATA_DIR / "plate_cam.json"
 DEFAULT_CAM = {
     "url": config.PLATE_CAM_URL,   # http://<ip-esp32>  | thư mục/ảnh để chạy thử | "" = tắt
     "key": config.PLATE_CAM_KEY,   # khóa truy cập ESP32-CAM (?key=...), khớp CAM_KEY trong firmware
-    # vùng ảnh (tỉ lệ 0–1: x1, y1, x2, y2) của từng làn. Mặc định cả khung hình: Pi xoay camera (servo) về đúng cổng.
-    # Camera cố định nhìn cả hai làn thì chia đôi, vd. in [0, 0, 0.5, 1] và out [0.5, 0, 1, 1].
+    # vùng ảnh (tỉ lệ 0–1: x1, y1, x2, y2) của từng làn. Mặc định cả khung hình: camera đặt ngay chỗ cần quét.
+    # Một camera nhìn cả hai làn thì chia đôi, vd. in [0, 0, 0.5, 1] và out [0.5, 0, 1, 1].
     "roi": {"in": [0.0, 0.0, 1.0, 1.0], "out": [0.0, 0.0, 1.0, 1.0]},
     "flash": 80,                   # đèn flash ESP32-CAM bật khi chụp biển (0 = tắt, 1–255; lóa biển thì giảm)
-    "aim": False,                  # True: ESP32 có động cơ bước xoay camera -> gọi /aim?gate=in|out trước khi chụp
 }
 
 
@@ -145,8 +146,128 @@ class CamAuthError(RuntimeError):
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
 
+class CamStream:
+    """Luồng MJPEG :81/stream của ESP32-CAM, CHỈ mở khi có nơi cần: đang quét biển ở cổng ("scan") hoặc trang
+    thu phí đang xem ("view"). Không còn ai cần thì giữ thêm LINGER_S giây rồi đóng -> ESP32 thôi phát, mát hơn.
+    Đọc ở luồng nền, chỉ giữ khung JPEG mới nhất (nhận diện chậm hơn luồng cũng không bị trễ dần)."""
+
+    PORT = 81
+    LINGER_S = 4.0
+
+    def __init__(self, cam):
+        self.cam = cam
+        self.cv = threading.Condition()
+        self.users = defaultdict(int)
+        self.jpeg, self.seq, self.t = None, 0, 0.0
+        self.fps = 0.0
+        self.error = ""
+        self._thread = None
+        self._idle_since = None
+        self._reopen = False
+
+    @property
+    def active(self):
+        return self._thread is not None and time.time() - self.t < 3
+
+    def hold(self, tag):
+        with self.cv:
+            self.users[tag] += 1
+            self._idle_since = None
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True, name="esp32-stream")
+                self._thread.start()
+
+    def drop(self, tag):
+        with self.cv:
+            self.users[tag] -= 1
+            if self.users[tag] <= 0:
+                del self.users[tag]
+            self.cv.notify_all()
+
+    @contextmanager
+    def use(self, tag):
+        self.hold(tag)
+        try:
+            yield self
+        finally:
+            self.drop(tag)
+
+    def restart(self):
+        """Đổi địa chỉ / khóa camera: lần đọc kế tiếp mở lại luồng với cấu hình mới."""
+        with self.cv:
+            self.seq += 1000          # khung cũ (camera cũ) coi như đã xem
+            self.jpeg = None
+            self._reopen = True
+
+    def _wanted(self):
+        """Gọi khi đang giữ self.cv."""
+        if self.users:
+            self._idle_since = None
+            return True
+        if self._idle_since is None:
+            self._idle_since = time.time()
+        return time.time() - self._idle_since < self.LINGER_S
+
+    def wait_frame(self, after, timeout):
+        """(seq, jpeg) của khung mới hơn `after`; hết giờ trả (after, None)."""
+        end = time.time() + timeout
+        with self.cv:
+            while self.seq <= after or self.jpeg is None:
+                left = end - time.time()
+                if left <= 0:
+                    return after, None
+                self.cv.wait(min(left, 0.25))
+            return self.seq, self.jpeg
+
+    def _run(self):
+        while True:
+            with self.cv:
+                if not self._wanted():
+                    self._thread = None
+                    self.jpeg = None
+                    self.cv.notify_all()
+                    return
+            try:
+                self._read()
+            except Exception as e:
+                self.error = f"{e}"
+                with self.cv:
+                    self.cv.notify_all()
+                time.sleep(1.0)
+
+    def _read(self):
+        self._reopen = False
+        url = self.cam.signed_url("/stream", {"_": str(int(time.time() * 1000))}, port=self.PORT)
+        with urllib.request.urlopen(url, timeout=5) as r:
+            last, self.fps = None, 0.0
+            while True:
+                with self.cv:
+                    if not self._wanted() or self._reopen:
+                        return            # đóng kết nối -> ESP32 dừng phát
+                length = None
+                while True:
+                    line = r.readline()
+                    if not line:
+                        raise RuntimeError("ESP32 ngắt luồng")
+                    line = line.strip()
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                    elif not line and length is not None:
+                        break
+                data = r.read(length)
+                now = time.time()
+                if last is not None:      # khung/s trung bình trượt (bỏ khung đầu: đến ngay khi mở luồng)
+                    f = 1 / max(1e-3, now - last)
+                    self.fps = 0.8 * self.fps + 0.2 * f if self.fps else f
+                last = now
+                with self.cv:
+                    self.jpeg, self.seq, self.t, self.error = data, self.seq + 1, now, ""
+                    self.cv.notify_all()
+                self.cam.last_ok = now
+
+
 class PlateCamera:
-    """Lấy ảnh theo yêu cầu từ ESP32-CAM (không giữ luồng MJPEG liên tục -> ESP32 mát và ổn định hơn).
+    """Lấy ảnh từ ESP32-CAM: luồng MJPEG mở theo yêu cầu (CamStream), hoặc từng ảnh qua /capture.
 
     Bảo mật (khớp esp32_cam.ino): mọi lệnh ký HMAC-SHA256(CAM_KEY, "req|<đường dẫn>?<tham số>&n=<nonce>"),
     nonce lấy từ /nonce hoặc header X-Nonce của câu trả lời trước, mỗi nonce dùng một lần. Câu trả lời phải mang
@@ -164,12 +285,20 @@ class PlateCamera:
         self.error = ""
         self.last_frame = None
         self._files, self._fi = [], 0
+        self.stream = CamStream(self)
+        self._seen = 0                 # số thứ tự khung luồng đã dùng gần nhất
 
     def configure(self, cfg):
         self.cfg = cfg
         self.error = ""
         self._files = []
         self._next = None
+        self.stream.restart()
+
+    def is_esp(self):
+        """Nguồn ảnh là ESP32-CAM chạy firmware esp32_cam.ino (có luồng :81/stream, lệnh ký HMAC)."""
+        base = (self.cfg.get("url") or "").strip().rstrip("/")
+        return base.startswith("http") and not (base.endswith((".jpg", ".jpeg")) or "/capture" in base)
 
     # ------------------------------------------------ gọi ESP32 có ký HMAC
     def _base(self, port=None):
@@ -222,7 +351,7 @@ class PlateCamera:
         return f"{self._base(port)}{path}?{q}"
 
     def request(self, path, params=None, timeout=2.0):
-        """Gọi một lệnh của ESP32 (/capture, /aim, /control, /status), trả về nội dung đã kiểm chữ ký."""
+        """Gọi một lệnh của ESP32 (/capture, /control, /status), trả về nội dung đã kiểm chữ ký."""
         params = list((params or {}).items())
         key = self._key()
         if not key or config.PLATE_CAM_LEGACY:
@@ -268,6 +397,24 @@ class PlateCamera:
             self.error = f"{e}"
             return None
 
+    def grab_live(self, timeout=1.5):
+        """Khung MỚI (chưa dùng) từ luồng stream của ESP32. Luồng không chạy được -> chụp /capture thay.
+        Gọi trong `with cam.stream.use(...)` để luồng không bị đóng giữa chừng."""
+        if not self.is_esp():
+            return self.grab(timeout)
+        seq, jpg = self.stream.wait_frame(self._seen, timeout)
+        if jpg is None:
+            if self.stream.error:          # cổng 81 tắt / lỗi -> vẫn đọc được biển bằng ảnh chụp
+                return self.grab(timeout)
+            self.error = "luồng ESP32-CAM chưa có khung mới"
+            return None
+        self._seen = seq
+        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        self.last_ok, self.error, self.last_frame = time.time(), "", img
+        return img
+
     def _grab_http(self, url, timeout):
         base = url.rstrip("/")
         if base.endswith((".jpg", ".jpeg")) or "/capture" in base:   # nguồn ảnh khác (không phải firmware này)
@@ -288,17 +435,6 @@ class PlateCamera:
             return True
         except Exception:
             return False
-
-    def aim(self, gate, timeout=8.0):
-        """Bảo ESP32 quay động cơ bước về cổng `gate` (trả lời sau khi quay xong + chờ hết rung). None nếu lỗi."""
-        url = (self.cfg.get("url") or "").strip()
-        if not url.startswith("http"):
-            return {"moved": 0, "ms": 0}   # nguồn ảnh/thư mục chạy thử: không có động cơ
-        try:
-            return json.loads(self.request("/aim", {"gate": gate}, timeout=timeout).decode() or "{}")
-        except Exception as e:
-            self.error = f"không xoay được camera: {e}"
-            return None
 
     def _grab_file(self, path):
         """Chạy thử không cần ESP32: một ảnh, hoặc thư mục ảnh (lần lượt từng ảnh mỗi lần xe tới)."""
@@ -439,19 +575,17 @@ class PlateModel:
 
 # ============================================================ xếp lượt dùng camera (1 camera cho 2 cổng)
 class CameraQueue:
-    """Mỗi lúc chỉ một cổng dùng camera. Cổng RA được ưu tiên: khi camera xoay được (aim), yêu cầu của cổng VÀO
-    chờ một khoảng ngắn để nếu cổng ra cũng vừa có xe thì cổng ra được quét trước; xe vào chỉ được phục vụ khi
-    không còn xe ra nào chờ. Một lượt đang đọc dở thì không bị ngắt."""
+    """Mỗi lúc chỉ một cổng dùng camera (1 camera cho 2 cổng). Hai cổng cùng chờ thì cổng RA được phục vụ trước.
+    Một lượt đang đọc dở thì không bị ngắt."""
 
     PRIORITY = ("out", "in")
 
-    def __init__(self, window_s=0.3):
-        self.window = window_s
+    def __init__(self):
         self.cv = threading.Condition()
         self.owner = None
         self.waiting = {}
 
-    def _turn(self, gate, use_window):
+    def _turn(self, gate):
         if self.owner is not None:
             return False
         for g in self.PRIORITY:
@@ -459,16 +593,14 @@ class CameraQueue:
                 break
             if g in self.waiting:
                 return False
-        if use_window and gate != self.PRIORITY[0]:
-            return time.time() - self.waiting[gate] >= self.window
         return True
 
-    def acquire(self, gate, timeout, use_window=True, cancel=None):
+    def acquire(self, gate, timeout, cancel=None):
         t0 = time.time()
         with self.cv:
             self.waiting[gate] = t0
             try:
-                while not self._turn(gate, use_window):
+                while not self._turn(gate):
                     left = timeout - (time.time() - t0)
                     if left <= 0 or (cancel is not None and cancel.is_set()):
                         return False
@@ -494,6 +626,8 @@ class PlateReader:
         self._load_lock = threading.Lock()
         self.queue = CameraQueue()
         self._cancel = {"in": threading.Event(), "out": threading.Event()}   # Pi báo xe đã rời cổng -> dừng quét
+        self.scanning = {}   # cổng -> thời điểm bắt đầu quét (có xe đang chờ ở cổng); trang thu phí hiện thông báo
+        self.on_change = None   # main.py gán: đẩy trạng thái mới lên dashboard khi bắt đầu / xong một lượt quét
 
     def cancel(self, gate):
         """Pi báo cảm biến không còn thấy xe ở cổng `gate`: dừng lượt quét đang chạy (hoặc đang chờ camera)."""
@@ -517,8 +651,11 @@ class PlateReader:
 
     def status(self):
         m = self.model
+        st = self.cam.stream
         return {"enabled": self.enabled, "url": self.cam.cfg.get("url"), "online": self.cam.online(),
                 "error": self.cam.error, "model_ready": bool(m and m.ready),
+                "scanning": dict(self.scanning), "live": self.cam.is_esp(),
+                "stream": {"active": st.active, "fps": round(st.fps, 1) if st.active else 0, "error": st.error},
                 "model_error": m.error if m else "", "roi": self.cam.cfg.get("roi"),
                 "required": config.PLATE_REQUIRED, "recent": self.recent[:8]}
 
@@ -539,21 +676,37 @@ class PlateReader:
 
     FLASH_WARMUP_S = 0.25  # chờ cảm biến ảnh chỉnh lại độ phơi sáng sau khi bật flash
 
+    def _changed(self):
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
     def read(self, gate, budget=None):
-        """Đọc biển số ở một cổng: xoay camera về cổng, bật flash rồi QUÉT LIÊN TỤC (chụp + nhận diện từng ảnh)
-        tới khi chốt được biển (PLATE_CONFIRM ảnh đọc ra cùng một biển hợp lệ), Pi báo xe đã rời cổng (cancel),
-        hoặc hết `budget` giây (gồm chờ lượt camera + xoay + quét). Dừng quét = ESP32 không chụp nữa, tắt flash.
+        """Đọc biển số ở một cổng: mở luồng stream ESP32-CAM (camera đặt sẵn ở chỗ quét), bật flash rồi QUÉT
+        LIÊN TỤC (nhận diện từng khung mới) tới khi chốt được biển (PLATE_CONFIRM khung đọc ra cùng một biển hợp
+        lệ), Pi báo xe đã rời cổng (cancel), hoặc hết `budget` giây (gồm chờ lượt camera + quét). Xong thì đóng
+        luồng, tắt flash.
 
         Trả về dict: plate (chuẩn hóa hoặc None), display, conf, image (ảnh bằng chứng), reason, cancelled,
-        timing {wait_ms, aim_ms, frames, capture_ms, detect_ms, read_ms} để biết chậm ở bước nào.
+        timing {wait_ms, frames, capture_ms, detect_ms, read_ms} để biết chậm ở bước nào.
         """
+        self.scanning[gate] = time.time()
+        self._changed()
+        try:
+            return self._read(gate, budget)
+        finally:
+            self.scanning.pop(gate, None)
+            self._changed()
+
+    def _read(self, gate, budget):
         t0 = time.time()
         cancel = self._cancel.get(gate) or threading.Event()
         cancel.clear()
-        aim = bool(self.cam.cfg.get("aim")) and self.enabled
-        budget = budget or (config.PLATE_BUDGET + (config.PLATE_AIM_MAX_S if aim else 0))
-        t = {"wait_ms": 0, "aim_ms": 0, "frames": 0, "capture_ms": 0, "detect_ms": 0, "flash": False}
-        if not self.queue.acquire(gate, timeout=max(0.5, budget - 1.0), use_window=aim, cancel=cancel):
+        budget = budget or config.PLATE_BUDGET
+        t = {"wait_ms": 0, "frames": 0, "capture_ms": 0, "detect_ms": 0, "flash": False}
+        if not self.queue.acquire(gate, timeout=max(0.5, budget - 1.0), cancel=cancel):
             if cancel.is_set():
                 res = self._cancelled(gate)
             else:
@@ -563,14 +716,8 @@ class PlateReader:
         try:
             t["wait_ms"] = int((time.time() - t0) * 1000)
             self._t = t
-            if aim and not cancel.is_set():
-                ta = time.time()
-                r = self.cam.aim(gate, timeout=config.PLATE_AIM_MAX_S)
-                t["aim_ms"] = int((time.time() - ta) * 1000)
-                if r is None:
-                    res = self._done(gate, None, 0.0, None, f"Không xoay được camera về cổng: {self.cam.error}")
-                    res["timing"] = {**t, "read_ms": int((time.time() - t0) * 1000)}
-                    return res
+            if self.cam.is_esp():
+                self.cam.stream.hold("scan")     # mở luồng ngay, song song với bật flash
             flash = int(self.cam.cfg.get("flash") or 0)
             if flash > 0 and self.enabled and not cancel.is_set():
                 t["flash"] = self.cam.set_flash(flash)
@@ -581,6 +728,8 @@ class PlateReader:
             finally:
                 if t["flash"]:
                     self.cam.set_flash(0)
+                if self.cam.is_esp():
+                    self.cam.stream.drop("scan")
             res["timing"] = {**t, "read_ms": int((time.time() - t0) * 1000)}
             return res
         finally:
@@ -611,7 +760,7 @@ class PlateReader:
             if left <= 0:
                 break
             tc = time.time()
-            img = self.cam.grab(timeout=max(0.3, min(2.0, left)))
+            img = self.cam.grab_live(timeout=max(0.3, min(2.0, left)))
             self._t["capture_ms"] += int((time.time() - tc) * 1000)
             if img is None:              # ESP32 lỡ một ảnh: thử lại, không bỏ cả lượt
                 time.sleep(0.2)

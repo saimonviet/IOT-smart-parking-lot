@@ -238,11 +238,13 @@ Trên dashboard, thanh trên cùng sẽ báo Raspberry Pi và Camera chuyển sa
 
 ## Nhận diện biển số (ESP32-CAM)
 
-Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-CAM gắn trên động cơ bước 28BYJ-48** (mạch ULN2003 nối vào GPIO 14/15/13/12 của chính ESP32-CAM — Pi không còn chân trống). Cảm biến cổng nào có xe → Pi báo server → server gọi `/aim?gate=in|out`, ESP32 quay camera về cổng đó (chờ hết rung) → server chụp liền 3 ảnh → nhận diện → bỏ phiếu. Hai cổng cùng có xe thì **cổng ra được quét trước**, xe vào xếp hàng chờ (server điều phối, một lượt đang đọc không bị ngắt). Vị trí 2 cổng chỉnh bằng nút nhích ±16/±128 bước trên trang cài đặt của ESP32 (`http://<ip>`, nhập `CAM_KEY` ngay trên trang — trình duyệt tự ký lệnh, khóa không gửi qua mạng) rồi bấm "Lưu chỗ này = cổng VÀO/RA"; vị trí được nhớ qua mất điện. Bật "Camera xoay bằng động cơ bước" ở trang Thiết bị. Không dùng động cơ: tắt ô đó, đặt camera nhìn cả hai làn và chia vùng ảnh mỗi làn một nửa.
+Mỗi xe ra/vào đều phải được đọc biển số bằng **một ESP32-CAM đặt cố định** — tự tay đưa camera vào chỗ cần quét biển (không có động cơ xoay); một camera nhìn cả hai làn thì chia vùng ảnh mỗi làn trên trang Thiết bị. Cảm biến cổng nào có xe → Pi báo server → server **mở luồng MJPEG** `:81/stream` của ESP32 (ký HMAC) → nhận diện từng khung mới → bỏ phiếu → xong thì **đóng luồng**; lúc không có xe ESP32 không phát gì. Luồng lỗi (cổng 81 tắt) thì server tự chụp từng ảnh qua `/capture`. Hai cổng cùng có xe thì **cổng ra được quét trước**, xe vào xếp hàng chờ (một lượt đang đọc không bị ngắt). Trang cài đặt của ESP32 (`http://<ip>`, nhập `CAM_KEY` ngay trên trang — trình duyệt tự ký lệnh, khóa không gửi qua mạng) có nút *Xem trực tiếp* để đặt camera đúng chỗ.
+
+Trang **Xe ra vào → thu phí** có khung **Camera cổng (ESP32-CAM)**: khi có xe đang chờ ở cổng (đang đọc biển, hoặc chờ thanh toán) trang hiện thông báo *"Có xe đang chờ ở cổng ra…"* và tự mở luồng trực tiếp; không có xe thì camera nghỉ, bấm *Xem camera* để xem tay. Trình duyệt xem qua server (`/api/plate-cam/stream`), server chỉ mở luồng của ESP32 khi có người xem và đóng sau khi rời trang.
 
 ```
- xe tới cổng ─► Pi (siêu âm) ──"arrive"──► server ──GET /capture──► ESP32-CAM
-                                            │  chụp liền 3 ảnh → YOLO tìm biển → CRNN đọc chữ → bỏ phiếu
+ xe tới cổng ─► Pi (siêu âm) ──"arrive"──► server ──mở :81/stream──► ESP32-CAM (đóng luồng khi xong)
+                                            │  từng khung mới → YOLO tìm biển → CRNN đọc chữ → bỏ phiếu
                                             ▼
              vào: biển mới → ghi lượt + cấp ô  │  ra: khớp lượt vào (lệch ≤1 ký tự) → tính phí → mở rào
              không đọc được / trùng xe / không có lượt vào → giữ rào, màn hình báo, bảo vệ xử lý tay trên dashboard
@@ -273,18 +275,18 @@ cho lệnh kế tiếp (`X-Nonce`) nên quét liên tục không tốn thêm lư
 | `PLATE_MATCH_DIST` | `1` | cổng ra chấp nhận lệch tối đa n ký tự so với lúc vào (khi chỉ có 1 xe khớp) |
 | `PLATE_SCAN_MAX_S` | `30` | xe ở cổng: quét liên tục (chụp + nhận diện) tối đa bấy nhiêu giây (tự rút ngắn theo `request_timeout_s` của Pi) |
 | `PLATE_CONFIRM` | `2` | số ảnh đọc ra cùng một biển hợp lệ thì chốt biển, dừng quét, mở rào |
-| `PLATE_FRAME_GAP_S` | `0.1` | nghỉ giữa 2 lần chụp |
+| `PLATE_FRAME_GAP_S` | `0.1` | nghỉ giữa 2 khung đem nhận diện |
 | `PLATE_BUDGET` | `4.0` | giây đọc biển khi bấm *Đọc thử* trên web |
 
-**Luồng quét biển.** Cảm biến siêu âm thấy xe → Pi gửi `arrive` → server xoay ESP32-CAM về cổng, bật flash, chụp + nhận diện
+**Luồng quét biển.** Cảm biến siêu âm thấy xe → Pi gửi `arrive` → server mở luồng ESP32-CAM, bật flash, nhận diện từng khung
 liên tục tới khi `PLATE_CONFIRM` ảnh đọc ra cùng một biển → trả kết quả, Pi mở rào. Nếu cảm biến trống liên tục
-`gates.cancel_after_s` giây (mặc định 3) trong lúc quét, Pi gửi `cancel` → server dừng quét, tắt flash, không cấp ô.
+`gates.cancel_after_s` giây (mặc định 3) trong lúc quét, Pi gửi `cancel` → server dừng quét, tắt flash, đóng luồng, không cấp ô.
 Hết `PLATE_SCAN_MAX_S` mà chưa chốt: lấy biển đọc chắc chắn nhiều lần nhất, không có thì từ chối (chờ bảo vệ nhập tay).
 | `PLATE_CAM_URL` | (trống) | địa chỉ ESP32-CAM ban đầu; có thể là **thư mục ảnh** để chạy thử không cần ESP32 |
 
-**Đèn flash và thời gian xử lý.** Trang Thiết bị → Camera biển số có thanh *Đèn flash khi chụp biển* (0 = tắt): server bật flash ESP32-CAM ngay trước khi chụp và tắt sau khi đọc xong (thêm ~0,25 s). Mỗi lượt xe được ghi thời gian từng bước vào Nhật ký (loại `timing`, ví dụ *Cổng vào: 51G-123.45, cho qua — tổng 640 ms, đọc biển 610 ms = 2 ảnh (chụp 420 ms, nhận diện 150 ms)*), cột thời gian ở trang Xe ra vào, và dòng `[timing in]` trên console của Pi (gồm cả thời gian chờ camera xoay và mạng). Lượt quá 10 s được đánh dấu cảnh báo.
+**Đèn flash và thời gian xử lý.** Trang Thiết bị → Camera biển số có thanh *Đèn flash khi chụp biển* (0 = tắt): server bật flash ESP32-CAM ngay trước khi chụp và tắt sau khi đọc xong (thêm ~0,25 s). Mỗi lượt xe được ghi thời gian từng bước vào Nhật ký (loại `timing`, ví dụ *Cổng vào: 51G-123.45, cho qua — tổng 640 ms, đọc biển 610 ms = 2 ảnh (chụp 420 ms, nhận diện 150 ms)*), cột thời gian ở trang Xe ra vào, và dòng `[timing in]` trên console của Pi (gồm cả thời gian chờ server và mạng). Lượt quá 10 s được đánh dấu cảnh báo.
 
-Test camera + động cơ bước từ máy tính: `python tools/plate_cam_test.py --url http://<ip-esp32> --key <CAM_KEY>` (thư mục `pc_server`) — phím `i`/`o` xoay về cổng, `,` `.` nhích ±16 bước, `<` `>` ±128, `1`/`2` lưu vị trí cổng VÀO/RA, `t` chạy thử xoay qua lại 3 lượt, `c` chụp + nhận diện như server. Mặc định camera nghỉ (không stream), chỉ chụp khi bấm `c`; thêm `--stream` để xem luồng liên tục (cần đặt `STREAM_ENABLED = true` trong firmware — mặc định tắt, cổng 81 không mở).
+Test camera từ máy tính: `python tools/plate_cam_test.py --url http://<ip-esp32> --key <CAM_KEY>` (thư mục `pc_server`) — phím `c` chụp 3 ảnh + nhận diện như server, `f` đèn flash, `s` lưu ảnh. Mặc định camera nghỉ, chỉ chụp khi bấm `c`; thêm `--stream` để xem luồng liên tục và nhận diện từng khung (dùng khi đặt camera đúng chỗ).
 
 Chạy thử không cần ESP32: `$env:PLATE_CAM_URL="D:\model_training\data\plates\det\images\test"` — mỗi lượt xe dùng ảnh tiếp theo.
 

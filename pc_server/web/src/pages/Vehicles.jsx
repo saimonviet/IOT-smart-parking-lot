@@ -174,7 +174,7 @@ export default function Vehicles() {
         <BankForm onClose={() => setShowBank(false)}
           onSaved={() => { setShowBank(false); setDone('Đã lưu tài khoản nhận tiền'); setReload((n) => n + 1) }} />
       )}
-      <PaymentSection data={pay} isAdmin={isAdmin} label={label} onAct={payAct} onView={setViewer} />
+      <PaymentSection data={pay} cam={plateStatus} isAdmin={isAdmin} label={label} onAct={payAct} onView={setViewer} />
 
       <div className="grid-plates">
         <section className="card">

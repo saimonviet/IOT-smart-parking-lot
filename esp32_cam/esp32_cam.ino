@@ -10,15 +10,11 @@
  *   GET http://<ip>/control?flash=0..255&...       (đèn flash GPIO4; 0 = tắt; không lưu)
  *   GET http://<ip>/control?vflip=0|1&hmirror=0|1&size=sxga&quality=8&brightness=0&contrast=1&ae=0&...
  *       -> LƯU vào bộ nhớ ESP32 (khởi động lại vẫn giữ). reset=1 về mặc định. Đổi size thì ESP32 tự khởi động lại.
- *   GET http://<ip>/aim?gate=in|out&...            -> ĐỘNG CƠ BƯỚC xoay camera về cổng (chờ quay xong mới trả lời)
- *       &steps=±N (nhích tay) | &set=in|out (lưu vị trí hiện tại làm vị trí cổng) | &zero=1 (đặt vị trí hiện tại = 0)
- *   GET http://<ip>:81/stream?...                  -> luồng MJPEG để xem/căn camera — CHỈ khi STREAM_ENABLED = true
- *       (mặc định tắt: cổng 81 không mở, camera chỉ chụp khi được gọi /capture)
+ *   GET http://<ip>:81/stream?...                  -> luồng MJPEG. Server CHỈ mở luồng khi cần (có xe ở cổng đang
+ *       quét biển / trang thu phí đang xem) rồi đóng khi xong -> lúc rảnh camera nghỉ, không phát gì.
  *
- * Động cơ bước 28BYJ-48 + mạch ULN2003 (xoay camera giữa cổng vào và cổng ra):
- *   IN1 -> GPIO14, IN2 -> GPIO15, IN3 -> GPIO13, IN4 -> GPIO12 (các chân của khe thẻ SD — KHÔNG cắm thẻ nhớ)
- *   ULN2003 "+" -> 5V (cùng nguồn 5V/2A với ESP32-CAM), "-" -> GND chung. Vị trí được lưu, mất điện vẫn nhớ.
- *   Quay đi rồi quay ngược lại (không quay vòng tròn) -> dây camera không bị xoắn.
+ * Camera đặt CỐ ĐỊNH, tự tay đưa vào chỗ cần quét biển số (không có động cơ xoay). Một camera nhìn cả hai cổng
+ * thì chia vùng ảnh mỗi làn trên trang Thiết bị của dashboard.
  *
  * Nạp code (Arduino IDE):
  *   1. Boards Manager: cài "esp32 by Espressif Systems" (bản 3.x).
@@ -26,7 +22,7 @@
  *   3. Chép secrets.example.h thành secrets.h, điền WIFI_SSID / WIFI_PASS / CAM_KEY, nạp qua mạch FTDI (nối IO0 với GND khi nạp, rút ra rồi nhấn RESET).
  *   4. Mở Serial Monitor 115200 để xem IP, rồi nhập http://<ip> vào trang Thiết bị của dashboard.
  *
- * Nguồn: dùng 5V/2A ổn định (ESP32-CAM sụt áp khi phát WiFi + bật flash sẽ tự khởi động lại).
+ * Nguồn: 5V qua cổng USB của đế nạp ESP32-CAM-MB (nguồn yếu -> sụt áp khi phát WiFi + bật flash, tự khởi động lại).
  */
 #include "esp_camera.h"
 #include "esp_http_server.h"
@@ -53,18 +49,10 @@ const bool FLIP_VERTICAL = false;
 const bool MIRROR_HORIZONTAL = true;                // ảnh bị ngược như soi gương -> lật trái-phải
 const bool FLASH_ON_CAPTURE = false;                // luôn bật đèn flash khi chụp (server cũng tự bật được qua /control)
 const int FLASH_LEVEL = 60;                         // 0..255 (đèn rất sáng, để thấp tránh lóa biển)
-// Luồng MJPEG cổng 81: false = KHÔNG mở stream khi khởi động (chỉ chụp ảnh khi được gọi /capture).
-// Server không cần stream. Chỉ bật true khi muốn xem trực tiếp để căn góc (plate_cam_test.py --stream).
-const bool STREAM_ENABLED = false;
-
-// Động cơ bước xoay camera (false = camera đứng yên, /aim chỉ trả lời "ok")
-const bool STEPPER_ENABLED = true;
-const int STEPPER_PINS[4] = {14, 15, 13, 12};      // IN1..IN4 của ULN2003
-const int STEPS_PER_REV = 2048;                     // 28BYJ-48 chạy cả bước (2 cuộn): 2048 bước / vòng
-const int STEP_DELAY_MS = 3;                        // ms / bước: 3 = ~10 vòng/phút, êm. Rung tại chỗ -> tăng 4..5
-const int DEFAULT_IN_POS = 0;                       // vị trí (bước) nhìn cổng vào
-const int DEFAULT_OUT_POS = STEPS_PER_REV / 2;      // vị trí nhìn cổng ra: quay 180° (chỉnh trên trang cài đặt)
-const int AIM_SETTLE_MS = 350;                      // quay xong chờ camera hết rung rồi mới cho chụp
+// Luồng MJPEG cổng 81: server mở khi có xe ở cổng / trang thu phí đang xem, đóng khi xong.
+// false = không mở cổng 81, server chụp từng ảnh qua /capture thay cho luồng.
+const bool STREAM_ENABLED = true;
+const int STREAM_FRAME_GAP_MS = 60;                 // nghỉ giữa 2 khung của luồng (đỡ nóng, nhường /capture)
 
 // ------------------------------------------------------------ chân AI-Thinker
 #define PWDN_GPIO_NUM 32
@@ -138,36 +126,6 @@ void apply_sensor() {
   s->set_brightness(s, cfg.brightness);
   s->set_contrast(s, cfg.contrast);
   s->set_ae_level(s, cfg.ae);
-}
-
-// ------------------------------------------------------------ động cơ bước
-const uint8_t FULL_STEP[4][4] = {{1, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 1, 1}, {1, 0, 0, 1}};
-int motor_pos = 0, in_pos = DEFAULT_IN_POS, out_pos = DEFAULT_OUT_POS;
-const char *aimed = "?";
-
-void coils(const uint8_t *v) { for (int i = 0; i < 4; i++) digitalWrite(STEPPER_PINS[i], v[i]); }
-void coils_off() { static const uint8_t off[4] = {0, 0, 0, 0}; coils(off); }
-
-// quay tới vị trí tuyệt đối; ngắt điện cuộn dây khi xong (hộp số 1:64 tự giữ, động cơ không nóng)
-int move_to(int target) {
-  int n = 0;
-  while (motor_pos != target) {
-    motor_pos += (target > motor_pos) ? 1 : -1;
-    coils(FULL_STEP[((motor_pos % 4) + 4) % 4]);
-    delay(STEP_DELAY_MS);
-    n++;
-  }
-  coils_off();
-  prefs.putInt("pos", motor_pos);   // nhớ vị trí qua lần mất điện
-  return n;
-}
-
-void stepper_begin() {
-  for (int i = 0; i < 4; i++) { pinMode(STEPPER_PINS[i], OUTPUT); digitalWrite(STEPPER_PINS[i], LOW); }
-  motor_pos = prefs.getInt("pos", DEFAULT_IN_POS);
-  in_pos = prefs.getInt("in_pos", DEFAULT_IN_POS);
-  out_pos = prefs.getInt("out_pos", DEFAULT_OUT_POS);
-  aimed = motor_pos == in_pos ? "in" : motor_pos == out_pos ? "out" : "?";
 }
 
 // ------------------------------------------------------------ bảo mật: nonce dùng một lần + chữ ký HMAC-SHA256
@@ -329,10 +287,10 @@ esp_err_t status_handler(httpd_req_t *req) {
   char json[400];
   snprintf(json, sizeof(json),
            "{\"size\":\"%s\",\"quality\":%d,\"vflip\":%d,\"hmirror\":%d,\"brightness\":%d,\"contrast\":%d,"
-           "\"ae\":%d,\"stepper\":%d,\"gate\":\"%s\",\"pos\":%d,\"in_pos\":%d,\"out_pos\":%d,"
+           "\"ae\":%d,\"stream\":%d,"
            "\"rssi\":%d,\"uptime_s\":%lu,\"captures\":%lu,\"heap\":%u,\"psram\":%u}",
            size_name(cfg.size), cfg.quality, cfg.vflip, cfg.hmirror, cfg.brightness, cfg.contrast, cfg.ae,
-           STEPPER_ENABLED, aimed, motor_pos, in_pos, out_pos,
+           STREAM_ENABLED,
            WiFi.RSSI(), millis() / 1000, (unsigned long)captures, ESP.getFreeHeap(), ESP.getFreePsram());
   return send_signed_str(req, a, "application/json", json);
 }
@@ -355,7 +313,7 @@ esp_err_t control_handler(httpd_req_t *req) {
       for (auto &z : SIZES)
         if (strcmp(val, z.name) == 0 && z.size != cfg.size) { cfg.size = z.size; changed = restart = true; }
     }
-    if (get("reset")) {   // về mặc định cài đặt ảnh; GIỮ vị trí động cơ bước
+    if (get("reset")) {   // về mặc định cài đặt ảnh
       for (const char *k : {"size", "quality", "vflip", "hmirror", "bright", "contrast", "ae"}) prefs.remove(k);
       load_settings(); changed = restart = true;
     }
@@ -371,37 +329,6 @@ esp_err_t control_handler(httpd_req_t *req) {
   return ESP_OK;
 }
 
-// ------------------------------------------------------------ /aim: xoay camera về cổng
-esp_err_t aim_handler(httpd_req_t *req) {
-  Auth a;
-  if (!authorized(req, a)) return ESP_OK;
-  char query[400], val[16];
-  int moved = 0;
-  uint32_t t0 = millis();
-  if (STEPPER_ENABLED && httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-    auto get = [&](const char *k) { return httpd_query_key_value(query, k, val, sizeof(val)) == ESP_OK; };
-    if (get("gate")) {
-      bool out = strcmp(val, "out") == 0;
-      moved = move_to(out ? out_pos : in_pos);
-      aimed = out ? "out" : "in";
-      if (moved) delay(AIM_SETTLE_MS);
-    } else if (get("steps")) {                       // nhích tay để căn góc
-      moved = move_to(motor_pos + constrain(atoi(val), -STEPS_PER_REV, STEPS_PER_REV));
-      aimed = "?";
-    } else if (get("set")) {                         // lưu vị trí hiện tại làm vị trí của cổng
-      if (strcmp(val, "out") == 0) { out_pos = motor_pos; prefs.putInt("out_pos", out_pos); aimed = "out"; }
-      else { in_pos = motor_pos; prefs.putInt("in_pos", in_pos); aimed = "in"; }
-    } else if (get("zero")) {                        // coi vị trí hiện tại là 0 (dời cả 2 vị trí cổng theo)
-      in_pos -= motor_pos; out_pos -= motor_pos; motor_pos = 0;
-      prefs.putInt("pos", 0); prefs.putInt("in_pos", in_pos); prefs.putInt("out_pos", out_pos);
-    }
-  }
-  char json[160];
-  snprintf(json, sizeof(json), "{\"enabled\":%d,\"gate\":\"%s\",\"pos\":%d,\"in_pos\":%d,\"out_pos\":%d,\"moved\":%d,\"ms\":%lu}",
-           STEPPER_ENABLED, aimed, motor_pos, in_pos, out_pos, moved, (unsigned long)(millis() - t0));
-  return send_signed_str(req, a, "application/json", json);
-}
-
 // ------------------------------------------------------------ / trang cài đặt
 const char PAGE[] = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ESP32-CAM</title><style>
@@ -410,7 +337,7 @@ body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:12px}img
 select{background:#333}label{min-width:100px}#st{color:#9c9;font-size:13px;white-space:pre-wrap;word-break:break-all}</style></head><body>
 <h3>ESP32-CAM - cài đặt camera biển số</h3><img id="v" alt="đang chụp...">
 <div class="g"><button onclick="t('vflip')">Lật trên-dưới</button><button onclick="t('hmirror')">Lật trái-phải (gương)</button>
-<button onclick="snap()">Chụp lại</button></div>
+<button onclick="snap()">Chụp lại</button><button style="background:#36c" onclick="live()">Xem trực tiếp</button></div>
 <div class="g"><label>Độ phân giải</label><select id="size" onchange="c('size',this.value)">
 <option value="vga">VGA 640x480</option><option value="svga">SVGA 800x600</option><option value="xga">XGA 1024x768</option>
 <option value="hd">HD 1280x720</option><option value="sxga">SXGA 1280x1024</option><option value="uxga">UXGA 1600x1200</option></select>
@@ -419,12 +346,6 @@ select{background:#333}label{min-width:100px}#st{color:#9c9;font-size:13px;white
 <div class="g"><label>Độ sáng</label><select id="brightness" onchange="c('brightness',this.value)"></select>
 <label>Tương phản</label><select id="contrast" onchange="c('contrast',this.value)"></select>
 <label>Bù sáng</label><select id="ae" onchange="c('ae',this.value)"></select></div>
-<h4>Động cơ bước xoay camera <span id="pos"></span></h4>
-<div class="g"><button onclick="a('gate=in')">Nhìn cổng VÀO</button><button onclick="a('gate=out')">Nhìn cổng RA</button></div>
-<div class="g"><label>Nhích</label><button onclick="a('steps=-128')">-128</button><button onclick="a('steps=-16')">-16</button>
-<button onclick="a('steps=16')">+16</button><button onclick="a('steps=128')">+128</button></div>
-<div class="g"><button style="background:#36c" onclick="a('set=in')">Lưu chỗ này = cổng VÀO</button>
-<button style="background:#36c" onclick="a('set=out')">Lưu chỗ này = cổng RA</button></div>
 <div class="g"><button onclick="c('flash',80)">Flash bật</button><button onclick="c('flash',0)">Flash tắt</button>
 <button style="background:#a33" onclick="confirm('Về cài đặt mặc định?')&&c('reset',1)">Mặc định</button></div><div id="st"></div>
 <div class="g"><label>CAM_KEY</label><input id="key" type="password" autocomplete="off"
@@ -452,9 +373,9 @@ async function load(){const r=await fetch(await signed('/status',''));
 if(!r.ok){document.getElementById('st').textContent='Chưa nhập khóa hoặc khóa sai ('+await r.text()+')';return}S=await r.json();
 ['size','quality','brightness','contrast','ae'].forEach(k=>{const e=document.getElementById(k);
 if(![...e.options].some(o=>o.value==S[k]))e.add(new Option(S[k],S[k]));e.value=S[k]});
-document.getElementById('st').textContent=JSON.stringify(S);
-document.getElementById('pos').textContent=S.stepper?'(vị trí '+S.pos+', vào='+S.in_pos+', ra='+S.out_pos+', đang nhìn: '+S.gate+')':'(đang tắt)'}
-async function a(q){document.getElementById('pos').textContent='(đang quay...)';await fetch(await signed('/aim',q));await load();snap()}
+document.getElementById('st').textContent=JSON.stringify(S)}
+async function live(){if(!S.stream){alert('Firmware đang tắt luồng (STREAM_ENABLED = false)');return}
+document.getElementById('v').src='http://'+location.hostname+':81'+await signed('/stream','_='+Date.now())}
 async function c(k,v){const r=await(await fetch(await signed('/control',k+'='+v))).text();
 if(r.includes('khoi dong')){document.getElementById('st').textContent='Đang khởi động lại...';setTimeout(()=>location.reload(),7000);return}
 await load();setTimeout(snap,400)}
@@ -483,7 +404,7 @@ esp_err_t stream_handler(httpd_req_t *req) {
     esp_camera_fb_return(fb);
     xSemaphoreGive(cam_lock);   // nhả giữa các khung để /capture chen vào được
     if (res != ESP_OK) break;
-    delay(80);                  // ~10 fps là đủ để căn góc, đỡ nóng
+    delay(STREAM_FRAME_GAP_MS);
   }
   return ESP_OK;
 }
@@ -493,17 +414,15 @@ void start_servers() {
   hc.server_port = 80;
   hc.ctrl_port = 32768;
   hc.max_uri_handlers = 8;
-  hc.recv_wait_timeout = 10;   // /aim có thể mất ~3 s khi quay 180°
+  hc.recv_wait_timeout = 10;
   hc.send_wait_timeout = 10;
   httpd_uri_t idx = {"/", HTTP_GET, index_handler, NULL};
-  httpd_uri_t aim = {"/aim", HTTP_GET, aim_handler, NULL};
   httpd_uri_t cap = {"/capture", HTTP_GET, capture_handler, NULL};
   httpd_uri_t st = {"/status", HTTP_GET, status_handler, NULL};
   httpd_uri_t ctl = {"/control", HTTP_GET, control_handler, NULL};
   httpd_uri_t non = {"/nonce", HTTP_GET, nonce_handler, NULL};
   if (httpd_start(&web_httpd, &hc) == ESP_OK) {
     httpd_register_uri_handler(web_httpd, &idx);
-    httpd_register_uri_handler(web_httpd, &aim);
     httpd_register_uri_handler(web_httpd, &cap);
     httpd_register_uri_handler(web_httpd, &st);
     httpd_register_uri_handler(web_httpd, &ctl);
@@ -525,7 +444,6 @@ void setup() {
   auth_lock = xSemaphoreCreateMutex();
   prefs.begin("cam", false);
   load_settings();
-  if (STEPPER_ENABLED) stepper_begin();
 
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -565,7 +483,6 @@ void setup() {
   s->set_gainceiling(s, GAINCEILING_4X);   // giới hạn khuếch đại -> ít nhiễu hạt khi thiếu sáng (tối quá thì dùng flash)
   apply_sensor();              // hướng ảnh, chất lượng, độ sáng... đã lưu
   Serial.printf("Camera: %s q%d vflip=%d hmirror=%d\n", size_name(cfg.size), cfg.quality, cfg.vflip, cfg.hmirror);
-  if (STEPPER_ENABLED) Serial.printf("Dong co buoc: vi tri %d (vao=%d, ra=%d)\n", motor_pos, in_pos, out_pos);
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);        // tắt tiết kiệm điện -> phản hồi nhanh, ổn định
@@ -578,8 +495,8 @@ void setup() {
   }
   String ip = WiFi.localIP().toString();
   Serial.printf("\nIP: http://%s\n", ip.c_str());
-  if (STREAM_ENABLED) Serial.printf("Stream: http://%s:81/stream (lenh phai ky HMAC)\n", ip.c_str());
-  else Serial.println("Stream: TAT (STREAM_ENABLED = false) - chi chup khi duoc goi /capture");
+  if (STREAM_ENABLED) Serial.printf("Stream: http://%s:81/stream (server mo khi can, lenh phai ky HMAC)\n", ip.c_str());
+  else Serial.println("Stream: TAT (STREAM_ENABLED = false) - server chup tung anh qua /capture");
   Serial.printf("Trang cai dat: http://%s  (nhap CAM_KEY tren trang; khoa KHONG gui qua mang)\n", ip.c_str());
   if (strlen(CAM_KEY) == 0) Serial.println("CANH BAO: CAM_KEY rong -> KHONG kiem tra chu ky, ai cung dieu khien duoc camera");
   else if (strlen(CAM_KEY) < 16) Serial.println("CANH BAO: CAM_KEY ngan hon 16 ky tu -> de bi do");

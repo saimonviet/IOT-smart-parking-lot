@@ -134,9 +134,8 @@ export default function PlateAiCard({ status, isAdmin }) {
             {saved && test.conf > 0 && <div className="small">Độ tin cậy {Math.round(test.conf * 100)}%, ngưỡng chấp nhận {Math.round(saved.min_conf * 100)}%</div>}
             {test.timing && (
               <div className="small">
-                Mất {(test.timing.read_ms / 1000).toFixed(2)} s: {test.timing.frames} ảnh, chụp {test.timing.capture_ms} ms,
+                Mất {(test.timing.read_ms / 1000).toFixed(2)} s: {test.timing.frames} ảnh, lấy ảnh {test.timing.capture_ms} ms,
                 nhận diện {test.timing.detect_ms} ms{test.timing.flash ? ', có flash' : ''}
-                {test.timing.aim_ms ? `, xoay camera ${test.timing.aim_ms} ms` : ''}
               </div>
             )}
           </div>

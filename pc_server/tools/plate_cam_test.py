@@ -1,31 +1,25 @@
 """Thử nhận diện biển số từ ESP32-CAM (chạy trên máy tính, dùng đúng mô hình + cách bỏ phiếu của server).
 
 ESP32-CAM không đủ sức chạy YOLO/CRNN, nên ESP32 chỉ gửi ảnh, máy tính nhận diện.
-  - MẶC ĐỊNH: KHÔNG stream, camera nghỉ. Chỉ khi bấm c (hoặc nút Chụp 3 ảnh / SPACE) mới CHỤP giống hệt server
-    khi xe tới cổng: chụp liền 3 ảnh (/capture) -> nhận diện cả 3 -> bỏ phiếu -> KẾT QUẢ (cho qua / chuyển bảo vệ).
-    Xoay động cơ (i/o/g, nhích, test xoay) cũng KHÔNG tự chụp — bấm c khi muốn xem hình.
-  - --stream: xem LUỒNG MJPEG cổng 81 và nhận diện liên tục (để căn góc, lấy nét). Biển giống nhau 3 khung -> "ON DINH".
+Camera đặt cố định (tự tay đưa vào chỗ cần quét biển), không có động cơ xoay.
+  - MẶC ĐỊNH: KHÔNG stream, camera nghỉ. Chỉ khi bấm c (hoặc nút Chụp 3 ảnh / SPACE) mới chụp liền 3 ảnh (/capture)
+    -> nhận diện cả 3 -> bỏ phiếu -> KẾT QUẢ (cho qua / chuyển bảo vệ).
+  - --stream: xem LUỒNG MJPEG cổng 81 và nhận diện liên tục (như server khi có xe ở cổng; dùng để đặt camera
+    đúng chỗ, lấy nét). Biển giống nhau 3 khung -> "ON DINH".
   - --auto: tự chụp lượt mới liên tục (nghỉ --interval giây giữa 2 lượt).
 
 Chạy (thư mục pc_server, đã kích hoạt .venv):
   python tools/plate_cam_test.py                                   # lấy URL/khóa đã lưu ở trang Thiết bị, bấm c để chụp
   python tools/plate_cam_test.py --url http://192.168.1.50 --key <CAM_KEY>
-  python tools/plate_cam_test.py --gate out                        # ESP32 có động cơ bước: xoay về cổng ra trước
-  python tools/plate_cam_test.py --stream                          # xem luồng liên tục như trước
+  python tools/plate_cam_test.py --stream                          # xem luồng liên tục để đặt camera
   python tools/plate_cam_test.py --source D:/anh_bien_so            # không có ESP32: ảnh / thư mục ảnh (c = ảnh tiếp theo)
 
-Nút bấm (chuột) dưới cửa sổ: [Cổng VÀO] [Cổng RA] [Đổi cổng] [Chụp 3 ảnh] — mỗi lần bấm động cơ bước quay 1 lần.
-  Hàng nút thứ 2 = TEST ĐỘNG CƠ BƯỚC: [-128] [-16] [+16] [+128] [Lưu=VÀO] [Lưu=RA] [Test xoay].
+Nút bấm (chuột) dưới cửa sổ: [Chụp 3 ảnh] [Đèn flash] [Lưu ảnh].
 Khi CHỤP (nút Chụp 3 ảnh / --capture) đèn flash tự bật như server (mức đã lưu ở trang Thiết bị, mặc định 80).
-Phím: q/ESC thoát | g đổi cổng | i / o xoay về cổng VÀO / RA | c (hoặc SPACE) chụp 3 ảnh như server
-      f bật/tắt đèn flash | s lưu ảnh + ảnh cắt biển | (--stream) SPACE tạm dừng luồng
-Phím động cơ bước: , / .  nhích -16 / +16 bước | < / >  (Shift) nhích -128 / +128 bước (2048 bước = 1 vòng)
-      1 / 2  lưu vị trí hiện tại = cổng VÀO / RA (ESP32 nhớ qua mất điện) | t  test xoay VÀO <-> RA 3 lượt, đo thời gian
-      m  in vị trí động cơ hiện tại
+Phím: q/ESC thoát | c (hoặc SPACE) chụp 3 ảnh như server | f bật/tắt đèn flash | s lưu ảnh + ảnh cắt biển
+      (--stream) SPACE tạm dừng luồng
 """
 import argparse
-import json
-import statistics
 import sys
 import threading
 import time
@@ -53,9 +47,8 @@ class LatestFrame:
         self.src = cam.signed_url("/stream", port=81)    # URL ký HMAC + nonce dùng một lần (khóa không nằm trên URL)
         self.cap = cv2.VideoCapture(self.src)
         if not self.cap.isOpened():
-            raise SystemExit(f"Không mở được luồng :81/stream — firmware mặc định TẮT stream "
-                             f"(đặt STREAM_ENABLED = true trong esp32_cam.ino rồi nạp lại), hoặc sai IP / khóa. "
-                             f"Bỏ --stream để dùng chế độ bấm c mới chụp.")
+            raise SystemExit(f"Không mở được luồng :81/stream — sai IP / khóa, hoặc firmware đang tắt stream "
+                             f"(STREAM_ENABLED = false trong esp32_cam.ino). Bỏ --stream để dùng chế độ bấm c mới chụp.")
         self.frame, self.seq, self.ok = None, 0, True
         self.lock = threading.Lock()
         self.fps, self._t = 0.0, time.time()
@@ -144,18 +137,11 @@ def compose(shots, per_frame, foot_text, foot_color, hud, width):
     return np.vstack(rows)
 
 
-BUTTONS = [
-    [("in", "Cong VAO  [i]"), ("out", "Cong RA  [o]"), ("toggle", "Doi cong  [g]"), ("shot", "Chup 3 anh  [c]")],
-    # hàng 2: test động cơ bước
-    [("-128", "-128 [<]"), ("-16", "-16 [,]"), ("+16", "+16 [.]"), ("+128", "+128 [>]"),
-     ("set_in", "Luu=VAO [1]"), ("set_out", "Luu=RA [2]"), ("sweep", "Test xoay [t]")],
-]
-NUDGE_KEYS = {",": -16, ".": 16, "<": -128, ">": 128}
-KEY_OF = {"in": "i", "out": "o", "toggle": "g", "shot": "c", "-128": "<", "-16": ",", "+16": ".", "+128": ">",
-          "set_in": "1", "set_out": "2", "sweep": "t"}
+BUTTONS = [[("shot", "Chup 3 anh  [c]"), ("flash", "Den flash  [f]"), ("save", "Luu anh  [s]")]]
+KEY_OF = {"shot": "c", "flash": "f", "save": "s"}
 
 
-def with_buttons(view, gate, aiming):
+def with_buttons(view):
     """Thêm các hàng nút dưới khung hình; trả về (ảnh, [(x1, y1, x2, y2, action)]) để bắt cú bấm chuột."""
     w = view.shape[1]
     bars, rects, y0 = [], [], view.shape[0]
@@ -164,14 +150,9 @@ def with_buttons(view, gate, aiming):
         bw = w // len(row)
         for i, (act, label) in enumerate(row):
             x1, x2 = i * bw + 6, (i + 1) * bw - 6
-            active = act == gate
-            color = (40, 140, 60) if active else (90, 90, 90)
-            if aiming == act:
-                color, label = (0, 140, 200), "dang quay..."
-            elif act.startswith("set_"):
-                color = (140, 90, 40)
+            color = (40, 140, 60) if act == "shot" else (90, 90, 90)
             cv2.rectangle(bar, (x1, 8), (x2, 44), color, -1)
-            cv2.rectangle(bar, (x1, 8), (x2, 44), (200, 200, 200) if active else (120, 120, 120), 1)
+            cv2.rectangle(bar, (x1, 8), (x2, 44), (120, 120, 120), 1)
             (tw, _), _ = cv2.getTextSize(label, FONT, 0.55, 1)
             sc = min(0.55, 0.55 * (x2 - x1 - 8) / max(1, tw))     # chữ dài thì thu nhỏ cho vừa nút
             (tw, _), _ = cv2.getTextSize(label, FONT, sc, 1)
@@ -220,7 +201,6 @@ def main():
     ap.add_argument("--interval", type=float, default=1.0, help="(--auto) nghỉ giữa 2 lượt chụp tự động (giây)")
     ap.add_argument("--flash", type=int, default=None,
                     help="độ sáng flash khi chụp 0–255 (mặc định: mức đã lưu ở trang Thiết bị; 0 = không bật)")
-    ap.add_argument("--gate", choices=["in", "out"], help="ESP32 có động cơ bước: xoay camera về cổng này lúc bắt đầu")
     ap.add_argument("--no-window", action="store_true", help="không mở cửa sổ, chỉ in kết quả")
     ap.add_argument("--width", type=int, default=1000, help="chiều rộng cửa sổ hiển thị")
     args = ap.parse_args()
@@ -243,114 +223,8 @@ def main():
         raise SystemExit(model.error)
     print("xong.")
 
-    gate = args.gate
-    aiming = None                                       # cổng đang xoay tới (động cơ quay ở luồng nền)
-    actions = deque()                                   # cú bấm nút / phím chờ xử lý
+    actions = deque()                                   # cú bấm nút chờ xử lý
     rects = []
-
-    def aim_to(g, then_shot=False):
-        """Mỗi lần bấm: quay động cơ bước 1 lần về cổng g (luồng nền, luồng hình vẫn chạy để thấy camera xoay)."""
-        nonlocal gate, aiming
-        if not is_http or aiming:
-            return
-        aiming = g
-
-        def run():
-            nonlocal gate, aiming
-            ta = time.time(); r = cam.aim(g)
-            ms = (time.time() - ta) * 1000
-            if r is None:
-                print(f"KHÔNG xoay được về cổng {g}: {cam.error}")
-            else:
-                motor.update(r)
-                gate = g
-                print(f"xoay camera về cổng {'VÀO' if g == 'in' else 'RA'}: {ms:.0f} ms"
-                      f"{' (đã đúng hướng)' if not r.get('moved') else ''}")
-                history.clear()
-                if then_shot:
-                    actions.append("shot")
-            aiming = None
-        threading.Thread(target=run, daemon=True).start()
-
-    # ---------------- test động cơ bước (lệnh /aim của firmware, chạy ở luồng nền để hình vẫn chạy khi quay)
-    motor = {}                                          # vị trí ESP32 trả về gần nhất: pos, in_pos, out_pos, enabled
-
-    def motor_call(q, timeout=15.0):
-        d = json.loads(cam.request("/aim", q, timeout=timeout).decode() or "{}")   # lệnh ký HMAC như server
-        motor.update(d)
-        if not d.get("enabled", 1):
-            print("  (!) firmware đang TẮT động cơ: đặt STEPPER_ENABLED = true trong esp32_cam.ino rồi nạp lại")
-        return d
-
-    def motor_job(act, fn):
-        nonlocal aiming
-        if not is_http:
-            print("Đang chạy với ảnh/thư mục — không có động cơ để test"); return
-        if aiming:
-            print("Động cơ đang quay, chờ xong rồi bấm lại"); return
-        aiming = act
-
-        def run():
-            nonlocal aiming
-            try:
-                fn()
-            except Exception as e:
-                print(f"LỖI động cơ ({act}): {e}")
-            finally:
-                aiming = None
-        threading.Thread(target=run, daemon=True).start()
-
-    def motor_text():
-        if "pos" not in motor:
-            return ""
-        return f" | buoc {motor['pos']} (VAO {motor.get('in_pos')} / RA {motor.get('out_pos')})"
-
-    def nudge(n):
-        def fn():
-            nonlocal gate
-            before = motor.get("pos", "?")
-            t = time.time(); d = motor_call({"steps": n})
-            gate = None                                 # đã rời vị trí cổng
-            history.clear()
-            print(f"nhích {n:+d} bước ({n * 360 / 2048:+.1f}°): vị trí {before} -> {d.get('pos')}, "
-                  f"{(time.time() - t) * 1000:.0f} ms")
-        motor_job(f"{n:+d}", fn)
-
-    def save_pos(g):
-        def fn():
-            nonlocal gate
-            d = motor_call({"set": g})
-            gate = g
-            print(f"ĐÃ LƯU vị trí {d.get('pos')} = cổng {'VÀO' if g == 'in' else 'RA'} "
-                  f"(VÀO {d.get('in_pos')} / RA {d.get('out_pos')}) — ESP32 nhớ qua mất điện")
-        motor_job("set_" + g, fn)
-
-    def sweep(rounds=3):
-        def fn():
-            nonlocal gate
-            print(f"TEST XOAY: {rounds} lượt VÀO -> RA -> VÀO. Nhìn hình: mỗi lần về phải đúng khung cũ.")
-            motor_call({"gate": "in"}); gate = "in"
-            times = []
-            for i in range(rounds):
-                for g in ("out", "in"):
-                    t = time.time(); d = motor_call({"gate": g}); ms = (time.time() - t) * 1000
-                    gate = g
-                    times.append(ms)
-                    print(f"  lượt {i + 1}: -> cổng {'RA ' if g == 'out' else 'VÀO'}  vị trí {d.get('pos')}  {ms:.0f} ms")
-            history.clear()
-            span = abs((motor.get("out_pos") or 0) - (motor.get("in_pos") or 0))
-            print(f"  => xong: trung bình {statistics.mean(times):.0f} ms/lần quay ({span} bước ≈ {span * 360 / 2048:.0f}°), "
-                  f"chậm nhất {max(times):.0f} ms.")
-            print("     Hình lệch dần sau mỗi lượt = động cơ TRƯỢT BƯỚC: kiểm tra nguồn 5V/2A, "
-                  "tăng STEP_DELAY_MS (4–5) trong firmware.")
-        motor_job("sweep", fn)
-
-    def show_motor():
-        def fn():
-            d = motor_call({})                          # không tham số = chỉ hỏi vị trí, không quay
-            print(f"động cơ: vị trí {d.get('pos')} | cổng VÀO {d.get('in_pos')} | cổng RA {d.get('out_pos')} "
-                  f"| đang nhìn: {d.get('gate')}")
-        motor_job("status", fn)
 
     def on_mouse(event, x, y, *_):
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -359,16 +233,6 @@ def main():
                     actions.append(act)
 
     history = deque(maxlen=3)
-    if gate and is_http:
-        ta = time.time(); r = cam.aim(gate)
-        print(f"xoay camera về cổng {gate}: {(time.time() - ta) * 1000:.0f} ms" if r is not None else f"KHÔNG xoay được: {cam.error}")
-        if r:
-            motor.update(r)
-    elif is_http:
-        try:
-            motor_call({}, timeout=3)                   # lấy vị trí động cơ để hiện trên màn
-        except Exception:
-            pass
     stream = None if capture_only else LatestFrame(cam)
     if not capture_only:
         mode = f"LUỒNG :81 nhận diện liên tục (bấm c để chụp {n} ảnh như server)"
@@ -389,8 +253,8 @@ def main():
         view = np.full((h, args.width, 3), 25, np.uint8)
         for i, (txt, color) in enumerate([("Camera dang nghi (khong stream)", WHITE),
                                           ("Bam  c  (hoac nut 'Chup 3 anh') de chup + nhan dien bien so", GREEN),
-                                          ("i / o: xoay ve cong VAO / RA   , . < >: nhich dong co   t: test xoay", WHITE),
-                                          ("1 / 2: luu vi tri cong VAO / RA   f: den flash   q: thoat", WHITE)]):
+                                          ("--stream: xem luong lien tuc de dat camera dung cho", WHITE),
+                                          ("f: den flash   s: luu anh   q: thoat", WHITE)]):
             cv2.putText(view, txt, (30, h // 2 - 60 + i * 40), FONT, 0.7, color, 2 if i == 1 else 1, cv2.LINE_AA)
     want = capture_only and not manual                  # True = cần chụp 1 lượt 3 ảnh
     hold_until = 0.0                                    # luồng: giữ kết quả chụp trên màn hình vài giây
@@ -421,7 +285,7 @@ def main():
         det_ms = (time.time() - t1) * 1000
         result = vote(per_frame)
         h, w = shots[0].shape[:2]
-        hud = (f"CHUP {len(shots)} anh {w}x{h}{' | cong ' + gate if gate else ''}{motor_text()} | chup {cap_ms:.0f} ms, "
+        hud = (f"CHUP {len(shots)} anh {w}x{h} | chup {cap_ms:.0f} ms, "
                f"nhan dien {det_ms:.0f} ms | tong {(time.time() - t0) * 1000:.0f} ms")
         each = " | ".join(f"{pretty(r[0][0]) or r[0][0] or '?'} {r[0][1]:.0%}" if r else "không thấy" for r in per_frame)
         plate, conf, ok = result
@@ -456,7 +320,6 @@ def main():
                     foot = ("khong thay bien so", RED)
                 h, w = frame.shape[:2]
                 hud = (f"LUONG :81 {w}x{h} | {stream.fps:.1f} fps | nhan dien {det:.0f} ms"
-                       f"{' | cong ' + gate if gate else ''}{motor_text()}{' | DANG QUAY...' if aiming else ''}"
                        f"{' | den bat' if light else ''}")
                 view = compose([frame], [reads], *foot, hud, args.width)
                 last = ([frame], [reads])
@@ -474,7 +337,7 @@ def main():
                     want = True
                 continue
             if view is not None:
-                shown, rects = with_buttons(view, gate, aiming) if is_http else (view, [])
+                shown, rects = with_buttons(view)
                 cv2.imshow(WIN, shown)
                 if not getattr(main, "_mouse", False):
                     cv2.setMouseCallback(WIN, on_mouse)
@@ -495,8 +358,6 @@ def main():
                 k = ord(KEY_OF[actions.popleft()])
             if k == ord("c"):
                 want = True
-            elif k == ord("g") and is_http:
-                aim_to("in" if gate == "out" else "out", then_shot=capture_only and not manual)
             elif k == ord(" "):
                 if capture_only and manual:
                     want = True
@@ -504,16 +365,6 @@ def main():
                     print("Tạm dừng — bấm phím bất kỳ để chạy tiếp"); cv2.waitKey(0)
             elif k == ord("s") and last:
                 save(*last)
-            elif k in (ord("i"), ord("o")) and is_http:
-                aim_to("in" if k == ord("i") else "out", then_shot=capture_only and not manual)
-            elif chr(k) in NUDGE_KEYS:
-                nudge(NUDGE_KEYS[chr(k)])
-            elif k in (ord("1"), ord("2")):
-                save_pos("in" if k == ord("1") else "out")
-            elif k == ord("t"):
-                sweep()
-            elif k == ord("m"):
-                show_motor()
             elif k == ord("f") and is_http:
                 light = 0 if light else (shot_flash or 80)
                 cam.set_flash(light)

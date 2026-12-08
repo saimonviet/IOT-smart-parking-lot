@@ -101,7 +101,7 @@ class Gate(threading.Thread):
         if self.name == "in":
             self.screen.hold(self.screen.message(["Đang đọc", "biển số..."]))
         t0 = time.time()
-        # server xoay ESP32-CAM về cổng và quét liên tục tới khi đọc được biển; xe rời cảm biến >= cancel_after giây
+        # server mở luồng ESP32-CAM (đặt sẵn ở chỗ quét) và quét liên tục tới khi đọc được biển; xe rời cảm biến >= cancel_after giây
         # thì báo server dừng quét. None = mất server / quá hạn
         res = self.link.request(self.name, self.timeout,
                                 cancel_check=lambda: self._clear_for(self.sensor.present, self.cancel_after))

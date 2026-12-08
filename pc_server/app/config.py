@@ -96,7 +96,6 @@ PLATE_DET_IMGSZ = int(_env("PLATE_DET_IMGSZ", "640"))
 PLATE_MIN_CONF = float(_env("PLATE_MIN_CONF", "0.5"))   # dưới ngưỡng này coi như KHÔNG đọc được
 # mỗi lượt xe: chụp liền PLATE_FRAMES ảnh từ ESP32-CAM rồi mới nhận diện cả loạt và bỏ phiếu
 PLATE_FRAMES = max(1, int(_env("PLATE_FRAMES", _env("PLATE_MAX_FRAMES", "3"))))
-PLATE_AIM_MAX_S = float(_env("PLATE_AIM_MAX_S", "6"))   # chờ ESP32 quay động cơ bước về cổng tối đa (giây)
 PLATE_FRAME_GAP_S = float(_env("PLATE_FRAME_GAP_S", "0.1"))   # nghỉ giữa 2 lần chụp (ảnh khác nhau chút -> bỏ phiếu có ý nghĩa)
 PLATE_BUDGET = float(_env("PLATE_BUDGET", "4.0"))       # giây đọc biển khi bấm "Đọc thử" trên web (không có xe thật)
 # Xe thật ở cổng: quét liên tục (chụp + nhận diện liên tiếp) tới khi chốt được biển, Pi báo xe đã đi, hoặc hết giờ

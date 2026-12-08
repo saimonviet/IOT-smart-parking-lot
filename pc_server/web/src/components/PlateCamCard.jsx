@@ -4,7 +4,8 @@ import { api, tokenUrl } from '../api'
 
 const GATES = [['in', 'Cổng vào', '#38bdf8'], ['out', 'Cổng ra', '#f87171']]
 
-/** Thiết bị ESP32-CAM ở cổng: địa chỉ, khóa, flash, động cơ xoay, vùng ảnh từng làn. Phần AI đọc biển nằm ở PlateAiCard. */
+/** Thiết bị ESP32-CAM ở cổng (đặt cố định chỗ quét biển): địa chỉ, khóa, flash, vùng ảnh từng làn.
+ *  Phần AI đọc biển nằm ở PlateAiCard. */
 export default function PlateCamCard({ status, isAdmin }) {
   const [cfg, setCfg] = useState(null)
   const [snap, setSnap] = useState(0)
@@ -23,8 +24,6 @@ export default function PlateCamCard({ status, isAdmin }) {
     try { const r = await fn(); if (ok) setMsg({ ok: true, text: ok(r) }) } catch (e) { setMsg({ ok: false, text: e.message }) } finally { setBusy(false) }
   }
   const save = () => run(() => api('/plate-cam', { method: 'PUT', body: cfg }), () => { setSnap(Date.now()); return 'Đã lưu cấu hình ESP32-CAM' })
-  const aim = (g, name) => run(() => api('/plate-cam/aim', { method: 'POST', body: { gate: g } }),
-    (r) => { setSnap(Date.now()); return r.moved ? `Đã xoay camera về ${name.toLowerCase()} (${(r.ms / 1000).toFixed(1)} s)` : `Camera đã nhìn ${name.toLowerCase()} sẵn` })
 
   return (
     <section className="card wide-plate">
@@ -39,10 +38,6 @@ export default function PlateCamCard({ status, isAdmin }) {
           </label>
           <label>Khóa truy cập (CAM_KEY trong firmware)
             <input value={cfg.key} onChange={(e) => setCfg({ ...cfg, key: e.target.value })} placeholder="để trống nếu không đặt" disabled={!isAdmin} />
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={!!cfg.aim} onChange={(e) => setCfg({ ...cfg, aim: e.target.checked })} disabled={!isAdmin} />
-            Camera xoay bằng động cơ bước (xoay về cổng có xe rồi mới chụp; xe ra được ưu tiên)
           </label>
           <label>Đèn flash khi chụp (0 = tắt, 255 = sáng nhất)
             <div className="flash-row">
@@ -61,15 +56,10 @@ export default function PlateCamCard({ status, isAdmin }) {
               ))}
             </div>
           ))}
-          <p className="muted small">Vùng tính theo tỉ lệ khung hình (0–1). Đặt mỗi vùng bao trọn chỗ xe dừng ở cổng tương ứng.</p>
+          <p className="muted small">Vùng tính theo tỉ lệ khung hình (0–1). Đặt camera vào chỗ cần quét biển rồi chỉnh mỗi vùng bao trọn chỗ xe dừng ở cổng tương ứng.</p>
           <div className="btn-row">
             <button className="btn btn-primary" disabled={!isAdmin || busy} onClick={save}>Lưu</button>
             <button className="btn" disabled={busy} onClick={() => setSnap(Date.now())}><RefreshCw size={15} /> Chụp xem</button>
-            {cfg.aim && GATES.map(([g, name]) => (
-              <button key={g} className="btn" disabled={!isAdmin || busy || !status?.enabled} onClick={() => aim(g, name)}>
-                Xoay về {name.toLowerCase()}
-              </button>
-            ))}
           </div>
         </div>
         <div className="platecam-view">

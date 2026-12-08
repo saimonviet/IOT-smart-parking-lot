@@ -120,6 +120,7 @@ login_guard = AuthGuard()  # đăng nhập web
 pi_pending = 0  # số kết nối Pi đang bắt tay
 layout = state = source = engine = None
 plates = PlateReader()  # camera biển số ESP32-CAM + mô hình ALPR
+plates.on_change = lambda: hub.threadsafe(push_state)   # có xe đang chờ ở cổng / quét xong -> báo dashboard
 detector_sel = None  # {"kind", "model", "threshold"} đang dùng
 
 
@@ -815,10 +816,9 @@ async def process_arrival(conn, gate, pi_timeout=None):
     read = None
     if plates.enabled:
         # trả lời trước khi Pi hết kiên nhẫn (Pi quá hạn sẽ tự chuyển chế độ offline).
-        # budget gồm cả chờ lượt camera (cổng kia đang đọc) + xoay động cơ bước + chụp + nhận diện
+        # budget gồm cả chờ lượt camera (cổng kia đang đọc) + nhận diện từng khung của luồng ESP32-CAM
         # quét liên tục tới khi chốt được biển / Pi báo xe đã đi (cancel) / hết giờ
-        cap = config.PLATE_SCAN_MAX_S + (config.PLATE_AIM_MAX_S if plates.cam.cfg.get("aim") else 0)
-        budget = max(0.8, min(cap, float(pi_timeout or 3.0) - 1.0))
+        budget = max(0.8, min(config.PLATE_SCAN_MAX_S, float(pi_timeout or 3.0) - 1.0))
         read = await asyncio.get_running_loop().run_in_executor(None, plates.read, gate, budget)
     if read and read.get("cancelled"):
         # xe lùi đi / không còn ở cổng: không cấp ô, không tính lượt, chỉ báo Pi và ghi nhật ký
@@ -854,10 +854,8 @@ def _log_timing(gate, read, res, t):
     parts = [f"tổng {t['total_ms']} ms"]
     if t.get("wait_ms", 0) > 50:
         parts.append(f"chờ cổng kia {t['wait_ms']} ms")
-    if t.get("aim_ms"):
-        parts.append(f"xoay camera {t['aim_ms']} ms")
     if "read_ms" in t:
-        parts.append(f"đọc biển {t['read_ms']} ms = {t['frames']} ảnh (chụp {t['capture_ms']} ms, "
+        parts.append(f"đọc biển {t['read_ms']} ms = {t['frames']} ảnh (lấy ảnh {t['capture_ms']} ms, "
                      f"nhận diện {t['detect_ms']} ms{', có flash' if t.get('flash') else ''})")
         if t.get("per_frame"):
             parts.append("từng ảnh: " + " | ".join(p or "không thấy" for p in t["per_frame"]))
@@ -874,7 +872,6 @@ class PlateCamBody(BaseModel):
     key: str = ""
     roi: dict
     flash: int = 0
-    aim: bool = False
 
 
 def _check_roi(roi):
@@ -921,7 +918,7 @@ def put_plate_cam(body: PlateCamBody, user=Depends(auth.require_admin)):
         raise HTTPException(400, "URL phải là http://<ip-esp32> (hoặc đường dẫn ảnh/thư mục có thật để chạy thử)")
     if not 0 <= body.flash <= 255:
         raise HTTPException(400, "Độ sáng flash phải trong khoảng 0–255")
-    cfg = {"url": url, "roi": _check_roi(body.roi), "flash": body.flash, "aim": body.aim,
+    cfg = {"url": url, "roi": _check_roi(body.roi), "flash": body.flash,
            "key": plates.cam.cfg.get("key", "") if body.key == "••••" else body.key.strip()}
     save_cam(cfg)
     plates.cam.configure(cfg)
@@ -962,21 +959,30 @@ def plate_cam_test(body: GateBody, user=Depends(auth.require_admin)):
     return plates.read(body.gate)
 
 
-@app.post("/api/plate-cam/aim")
-def plate_cam_aim(body: GateBody, user=Depends(auth.require_admin)):
-    """Bấm nút trên dashboard: ESP32 quay động cơ bước về cổng (xếp lượt với các lần đọc biển đang chạy)."""
-    if body.gate not in ("in", "out"):
-        raise HTTPException(400, "gate phải là in hoặc out")
-    if not plates.queue.acquire(body.gate, timeout=config.PLATE_AIM_MAX_S + config.PLATE_BUDGET, use_window=False):
-        raise HTTPException(409, "Camera đang bận đọc biển, thử lại sau")
-    try:
-        t = time.time()
-        r = plates.cam.aim(body.gate, timeout=config.PLATE_AIM_MAX_S)
-    finally:
-        plates.queue.release(body.gate)
-    if r is None:
-        raise HTTPException(502, plates.cam.error or "ESP32 không trả lời")
-    return {**r, "ms": int((time.time() - t) * 1000)}
+@app.get("/api/plate-cam/stream")
+async def plate_cam_stream(user=Depends(auth.current_user)):
+    """Luồng trực tiếp ESP32-CAM cho trang thu phí. Server chỉ mở luồng của ESP32 khi có người xem (hoặc đang quét
+    biển) và đóng sau khi trình duyệt rời trang — ESP32 không phải phát liên tục."""
+    if not plates.cam.is_esp():
+        raise HTTPException(400, "Camera biển số chưa cấu hình là ESP32-CAM (http://<ip>)")
+    st = plates.cam.stream
+    loop = asyncio.get_running_loop()
+
+    async def gen():
+        st.hold("view")
+        try:
+            seq = 0
+            while True:
+                seq2, jpg = await loop.run_in_executor(None, st.wait_frame, seq, 1.0)
+                if jpg is None:
+                    await asyncio.sleep(0.2)
+                    continue
+                seq = seq2
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+        finally:
+            st.drop("view")
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/plate-cam/reload-model")

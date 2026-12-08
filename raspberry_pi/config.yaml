@@ -10,7 +10,7 @@ server:
   key: "DÁN-KHÓA-TỪ-pi_secret.py"   # khóa bí mật dùng chung, KHÔNG chia sẻ. Không bao giờ gửi qua mạng
   fingerprint: ""                   # vân tay SHA-256 chứng chỉ server (ghim chứng chỉ, chống server giả)
   reconnect_s: 3
-  request_timeout_s: 40             # chờ server tối đa: chờ lượt camera + xoay động cơ bước + quét biển liên tục + cấp ô; quá hạn -> offline
+  request_timeout_s: 40             # chờ server tối đa: chờ lượt camera + quét biển liên tục + cấp ô; quá hạn -> offline
 
 offline:
   policy: deny                      # open = vẫn mở rào khi mất server | deny = không mở
