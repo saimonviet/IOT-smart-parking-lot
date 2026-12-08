@@ -1,4 +1,5 @@
-"""Điều phối màn hình TFT ở cổng vào: màn 'dính' (hướng dẫn xe vừa vào) > màn chờ; tin cổng ra chỉ hiện thoáng qua.
+"""Điều phối màn hình TFT: màn 'dính' (hướng dẫn xe vừa vào) > mã QR thu phí ở cổng ra > màn chờ;
+các tin khác chỉ hiện thoáng qua rồi quay về màn đang có.
 
 Không có màn hình (tft=None) thì mọi hàm bỏ qua, chương trình vẫn chạy.
 """
@@ -18,6 +19,7 @@ class Screen:
         self.statuses = []      # trạng thái từng ô (free/occupied/reserved), cùng thứ tự với lot["slots"]
         self.lot = None         # sơ đồ bãi do server gửi
         self.sticky = None      # hàm vẽ giữ nguyên cho tới khi bị gỡ
+        self.pay = None         # màn mã QR thu phí: giữ tới khi trả xong / xe rời cổng ra (xe vào chen ngang vẫn thấy)
         self._token = 0
         try:
             self.lot = json.loads(LOT_CACHE.read_text(encoding="utf-8"))
@@ -56,6 +58,8 @@ class Screen:
                 return
             if self.sticky:
                 self.sticky()
+            elif self.pay:
+                self.pay()
             else:
                 self.tft.idle(self.free, self.total, self.online, lot=self.lot, statuses=self.statuses)
 
@@ -70,6 +74,29 @@ class Screen:
             s["title"], s["lines"], s["arrow"], lot=self.lot, statuses=self.statuses,
             route=res.get("points"), target=res.get("slot"), steps=res.get("steps"), label=res.get("label"),
             plate=res.get("display"))
+
+    def payment(self, res):
+        """Hàm vẽ màn thu phí: mã VietQR (nếu server gửi kèm) + biển số + số tiền."""
+        fee = res.get("fee")
+        fee_txt = f"{fee:,}đ".replace(",", ".") if isinstance(fee, int) else ""
+        plate = (res.get("screen") or {}).get("lines", [""])[0] or res.get("plate", "")
+        if not res.get("qr"):
+            s = res.get("screen") or {"title": "MOI THANH TOAN", "lines": [plate, fee_txt]}
+            return self.message([s["title"], *s["lines"]])
+        return lambda: self.tft.payment(res["qr"], plate, fee_txt, res.get("bank"))
+
+    def show_payment(self, draw):
+        with self.lock:
+            self.pay = draw
+            self._token += 1
+            self.refresh()
+
+    def clear_payment(self):
+        with self.lock:
+            if self.pay:
+                self.pay = None
+                self._token += 1
+                self.refresh()
 
     def hold(self, draw):
         """Giữ màn hình `draw` cho tới khi release()."""

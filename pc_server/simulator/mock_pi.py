@@ -133,8 +133,32 @@ def on_entry(msg):
         print(f"  [TFT] {msg['screen']['title']} — rào KHÔNG mở")
 
 
+def on_exit(msg):
+    if msg is None:
+        print("  [CỔNG RA] server không trả lời")
+    elif msg.get("reason") == "payment":
+        qr = msg.get("qr")
+        print(f"  [TFT] MỜI THANH TOÁN | {' / '.join(msg['screen']['lines'])} | "
+              + (f"mã QR {len(qr)}x{len(qr)} ô" if qr else "không có mã QR (chưa cài tài khoản nhận tiền)"))
+        if qr:   # lưu mã QR như trên màn TFT để quét thử bằng điện thoại
+            img = np.full((len(qr) + 4, len(qr) + 4), 255, np.uint8)
+            for r, row in enumerate(qr):
+                for c, ch in enumerate(row):
+                    if ch == "1":
+                        img[r + 2, c + 2] = 0
+            out = Path("mock_tft_qr.png").resolve()
+            cv2.imwrite(str(out), cv2.resize(img, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST))
+            print(f"  [TFT] đã lưu mã QR: {out}")
+    elif msg.get("allowed"):
+        print("  [RÀO RA] mở")
+    else:
+        print(f"  [TFT] {msg['screen']['title']} — rào RA KHÔNG mở")
+
+
 def on_command(msg):
     print(f"  [LỆNH] {msg['cmd']} {msg.get('gate', '')}")
+    if msg.get("cmd") == "gate_result" and msg.get("gate") == "out" and isinstance(msg.get("result"), dict):
+        on_exit(msg["result"])
 
 
 def gate(name):
@@ -143,8 +167,8 @@ def gate(name):
         res = link.request(name, 3)
         if name == "in":
             on_entry(res)
-        elif res is not None:
-            print("  [RÀO RA] mở")
+        else:
+            on_exit(res)
     threading.Thread(target=go, daemon=True).start()
 
 

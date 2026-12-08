@@ -65,6 +65,8 @@ class Gate(threading.Thread):
                 else:
                     if self.name == "in":
                         self.screen.release()
+                    else:
+                        self.screen.clear_payment()   # xe chưa trả đã lùi đi: gỡ mã QR
                     self.state = "IDLE"
         elif self.state == "OPEN":
             if present and self._gap() >= self.new_car_gap:
@@ -144,6 +146,12 @@ class Gate(threading.Thread):
 
     def _exit(self, res):
         sc = self.screen
+        sc.clear_payment()
+        if res is not None and res.get("reason") == "payment":
+            # chờ thanh toán: hiện mã VietQR trên màn cho tài xế quét, rào đóng tới khi nhân viên xác nhận đã thu
+            sc.show_payment(sc.payment(res))
+            self.state = "DENIED"
+            return
         if res is None and not self.offline_open:
             sc.flash(sc.message(["OFFLINE", "Tạm dừng"]))
             self.state = "DENIED"

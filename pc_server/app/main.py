@@ -836,7 +836,7 @@ async def process_arrival(conn, gate, pi_timeout=None):
         res = state.handle_entry(read)
         body = {"type": "entry_result", **res}
     else:
-        res = state.handle_exit(read)
+        res = with_pay_qr(state.handle_exit(read))
         body = {"type": "exit_result", **res}
     timing = {**((read or {}).get("timing") or {}), "total_ms": int((time.time() - t0) * 1000)}
     body["timing"] = timing
@@ -845,6 +845,25 @@ async def process_arrival(conn, gate, pi_timeout=None):
     except Exception as e:
         print("[pi] không gửi được kết quả cổng:", e)
     _log_timing(gate, read, res, timing)
+
+
+def with_pay_qr(res):
+    """Xe phải trả tiền ở cổng ra: gửi kèm mã VietQR (ma trận điểm) để Pi hiện trên màn TFT cho tài xế tự quét."""
+    if res.get("reason") != "payment" or not res.get("visit_id"):
+        return res
+    cfg = payments.load()
+    if not payments.ready(cfg):
+        return res   # chưa cài tài khoản nhận tiền: màn Pi chỉ hiện số tiền
+    v = db.one("SELECT * FROM visits WHERE id=?", (res["visit_id"],))
+    if not v:
+        return res
+    try:
+        payload = payments.vietqr_payload(cfg["bank_bin"], cfg["account_no"], v["fee"], payments.memo(cfg, v))
+        return {**res, "qr": payments.qr_rows(payload),
+                "bank": f"{payments.bank_name(cfg['bank_bin'])} {cfg['account_no']}".strip()}
+    except Exception as e:   # thiếu segno... -> vẫn báo số tiền, chỉ không có QR trên màn Pi
+        print("[pay] không tạo được QR cho màn TFT:", e)
+        return res
 
 
 def _log_timing(gate, read, res, t):
@@ -1104,7 +1123,7 @@ async def manual_exit(body: PlateBody, user=Depends(auth.require_admin)):
     plate = _manual_plate(body.plate)
     read = {"plate": plate, "display": pretty(plate), "conf": 1.0, "reason": f"nhập tay bởi {user['sub']}",
             "image": (plates.recent[0].get("image") if plates.recent and plates.recent[0]["gate"] == "out" else None)}
-    res = state.handle_exit(read, mode="manual")
+    res = with_pay_qr(state.handle_exit(read, mode="manual"))
     if not res["allowed"] and res.get("reason") != "payment":
         raise HTTPException(409, f"Không có xe {pretty(plate)} trong bãi")
     # PAY_REQUIRED=1: lượt chuyển sang chờ thanh toán (rào vẫn đóng), mở rào ở trang Thu phí
@@ -1223,11 +1242,15 @@ async def confirm_payment(vid: int, body: PayBody, user=Depends(auth.current_use
 
 
 @app.post("/api/payments/{vid}/cancel")
-def cancel_payment(vid: int, user=Depends(auth.current_user)):
+async def cancel_payment(vid: int, user=Depends(auth.current_user)):
     try:
         state.cancel_payment(vid, user["sub"])
     except ValueError as e:
         raise HTTPException(409, str(e))
+    # gỡ mã QR trên màn TFT cổng ra, rào vẫn đóng
+    await hub.to_pi({"type": "command", "cmd": "gate_result", "gate": "out",
+                     "result": {"allowed": False, "reason": "pay_cancel",
+                                "screen": {"title": "DA HUY", "lines": ["Lien he bao ve"]}}})
     return {"ok": True}
 
 

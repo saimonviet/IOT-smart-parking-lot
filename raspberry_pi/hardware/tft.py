@@ -1,6 +1,7 @@
 """Màn hình TFT màu SPI ở cổng vào (ILI9341 / ST7735 / ST7789) qua luma.lcd.
 
-Ba màn: idle (màn chờ: số ô trống / sơ đồ bãi), guidance (hướng dẫn xe vào ô), message (thông báo chữ lớn).
+Các màn: idle (màn chờ: số ô trống / sơ đồ bãi), guidance (hướng dẫn xe vào ô), message (thông báo chữ lớn),
+payment (mã VietQR thu phí ở cổng ra — server gửi sẵn ma trận điểm, Pi chỉ vẽ).
 Font DejaVu có đủ dấu tiếng Việt.
 Bố cục vẽ cho màn 320x240, màn nhỏ hơn thì tự co theo tỉ lệ.
 Khi đã nhận sơ đồ bãi từ server (show_map: true), màn chờ vẽ sơ đồ với màu từng ô,
@@ -268,6 +269,61 @@ class Tft:
             for i, ln in enumerate(lines[:4 - bool(plate)], 1):
                 d.text((12 * k, y), f"{i}. {ln}", font=self.f_mid, fill=FG)
                 y += 40 * k
+
+    def payment(self, qr, plate, fee, bank=None):
+        """Màn thu phí: mã VietQR bên trái (ô vuông nguyên số pixel cho nét, viền trắng 2 ô), biển số + số tiền bên phải."""
+        with canvas(self.device) as d:
+            self._draw_payment(d, qr, plate, fee, bank)
+
+    def _draw_payment(self, d, qr, plate, fee, bank=None):
+        k = self.k
+        top = int(34 * k)
+        d.rectangle((0, 0, self.w, top - 1), fill=HEADER)
+        self._center(d, 4 * k, "MỜI THANH TOÁN", self.f_mid, HILITE)
+        n = len(qr) + 4                                   # + vùng trắng 2 ô mỗi bên (máy quét cần)
+        avail = self.h - top - int(6 * k)
+        m = max(1, avail // n)                            # mỗi ô QR = m x m pixel
+        size = m * n
+        x0, y0 = int(4 * k), top + (avail - size) // 2 + int(3 * k)
+        d.rectangle((x0, y0, x0 + size - 1, y0 + size - 1), fill="white")
+        for r, row in enumerate(qr):
+            y = y0 + (r + 2) * m
+            c = 0
+            while c < len(row):                           # vẽ cả đoạn ô đen liền nhau một lần cho nhanh
+                if row[c] == "1":
+                    e = c
+                    while e + 1 < len(row) and row[e + 1] == "1":
+                        e += 1
+                    d.rectangle((x0 + (c + 2) * m, y, x0 + (e + 3) * m - 1, y + m - 1), fill="black")
+                    c = e + 1
+                else:
+                    c += 1
+        # cột phải: biển số, số tiền, hướng dẫn
+        px = x0 + size + int(8 * k)
+        pw = self.w - px - int(4 * k)
+
+        def fit(text, fonts):
+            for f in fonts:
+                if d.textlength(text, font=f) <= pw:
+                    return f
+            return fonts[-1]
+        y = top + int(10 * k)
+        if plate:
+            f = fit(plate, (self.f_mid, self.f_small, self.f_tiny))
+            d.text((px, y), plate, font=f, fill=FG)
+            y += int(34 * k)
+        if fee:
+            f = fit(fee, (self.f_big, self.f_mid, self.f_small))
+            d.text((px, y), fee, font=f, fill=HILITE)
+            y += int(52 * k)
+        for row in _wrap(d, "Quét mã bằng app ngân hàng", self.f_small, pw):
+            d.text((px, y), row, font=self.f_small, fill=FG)
+            y += int(22 * k)
+        if bank:
+            y += int(6 * k)
+            for row in _wrap(d, bank, self.f_tiny, pw):
+                d.text((px, y), row, font=self.f_tiny, fill=DIM)
+                y += int(17 * k)
 
     def message(self, lines, big=False):
         with canvas(self.device) as d:

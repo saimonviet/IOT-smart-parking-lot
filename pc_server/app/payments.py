@@ -113,6 +113,14 @@ def vietqr_payload(bank_bin, account_no, amount, note=""):
     return body + _crc16(body)
 
 
+def qr_rows(payload: str):
+    """Ma trận điểm của mã QR: mỗi hàng một chuỗi '0'/'1' (1 = ô đen), không có viền.
+    Gửi cho Raspberry Pi để vẽ thẳng lên màn TFT ở cổng ra — Pi không cần cài thư viện QR."""
+    import segno
+    q = segno.make(payload, error="l")   # mức sửa lỗi thấp -> ít ô hơn, mỗi ô to hơn trên màn nhỏ
+    return ["".join("1" if v else "0" for v in row) for row in q.matrix_iter(scale=1, border=0)]
+
+
 def qr_svg(payload: str) -> bytes:
     import segno  # pip install segno (thuần Python)
     buf = io.BytesIO()
