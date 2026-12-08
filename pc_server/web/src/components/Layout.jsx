@@ -5,7 +5,7 @@ import { useLive } from '../useLive.js'
 
 const NAV = [
   { to: '/', label: 'Tổng quan', icon: LayoutDashboard },
-  { to: '/vehicles', label: 'Xe ra vào', icon: Car },
+  { to: '/vehicles', label: 'Xe ra vào & thu phí', icon: Car },
   { to: '/history', label: 'Lịch sử đỗ xe', icon: History },
   { to: '/analytics', label: 'Thống kê', icon: BarChart3 },
   { to: '/devices', label: 'Thiết bị & AI', icon: Cpu },

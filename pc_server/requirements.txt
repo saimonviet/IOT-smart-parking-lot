@@ -2,6 +2,7 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 pyjwt>=2.8
 cryptography>=42          # tạo chứng chỉ TLS tự ký cho cổng wss:// của Pi
+segno>=1.5               # tạo mã VietQR thu phí ở cổng ra (thuần Python)
 opencv-python-headless>=4.8
 numpy>=1.24
 websocket-client>=1.7     # cho simulator/mock_pi.py

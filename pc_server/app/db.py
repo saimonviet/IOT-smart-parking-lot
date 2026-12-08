@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS visits(
     exit_conf REAL,
     duration_s INTEGER,
     fee INTEGER,
-    status TEXT NOT NULL DEFAULT 'inside',   -- inside | done
+    status TEXT NOT NULL DEFAULT 'inside',   -- inside | paying (ở cổng ra, chờ trả tiền) | done
     entry_mode TEXT DEFAULT 'auto',          -- auto (camera) | manual (quản lý nhập tay)
     exit_mode TEXT,
     note TEXT
@@ -77,7 +77,12 @@ MIGRATIONS = [("sessions", "plate", "TEXT"), ("sessions", "visit_id", "INTEGER")
               # tài khoản: khóa/mở, thu hồi token khi đổi mật khẩu, bắt đổi mật khẩu mặc định
               ("users", "active", "INTEGER NOT NULL DEFAULT 1"),
               ("users", "token_ver", "INTEGER NOT NULL DEFAULT 0"),
-              ("users", "must_change", "INTEGER NOT NULL DEFAULT 0")]
+              ("users", "must_change", "INTEGER NOT NULL DEFAULT 0"),
+              # thu phí ở cổng ra
+              ("visits", "exit_req_at", "TEXT"),     # lúc xe tới cổng ra, bắt đầu chờ thanh toán
+              ("visits", "pay_method", "TEXT"),      # transfer | cash | manual (quản lý kết thúc lượt)
+              ("visits", "paid_at", "TEXT"),
+              ("visits", "paid_by", "TEXT")]
 
 
 def now_iso():

@@ -6,6 +6,7 @@ import ipaddress
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -15,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, stats
+from . import auth, config, db, payments, stats
 from . import secure_channel as sc
 from .detector import (KINDS, DetectionEngine, FrameSource, list_models, load_selection,
                        make_detector, render_frame, save_selection)
@@ -23,7 +24,7 @@ from . import layout as layout_mod
 from .layout import Layout
 from . import plates as plate_mod
 from .plates import PlateReader, clean, is_valid, pretty, save_cam
-from .state import LotState
+from .state import LotState, calc_fee
 
 
 class PiConn:
@@ -170,6 +171,8 @@ def on_state_event(kind, payload):
         hub.threadsafe(hub.to_dash, {"type": "event", "data": payload})
     elif kind == "plate":
         hub.threadsafe(hub.to_dash, {"type": "plate", "data": payload})
+    elif kind == "payment":   # có xe chờ thanh toán / vừa thanh toán -> trang Thu phí tải lại
+        hub.threadsafe(hub.to_dash, {"type": "payment", "data": payload})
 
 
 async def ticker():
@@ -859,7 +862,7 @@ def _log_timing(gate, read, res, t):
         if t.get("per_frame"):
             parts.append("từng ảnh: " + " | ".join(p or "không thấy" for p in t["per_frame"]))
     who = (read or {}).get("display") or (read or {}).get("guess") or "không rõ biển"
-    verdict = "cho qua" if res.get("allowed") else "từ chối"
+    verdict = "cho qua" if res.get("allowed") else ("chờ thanh toán" if res.get("reason") == "payment" else "từ chối")
     msg = f"Cổng {'vào' if gate == 'in' else 'ra'}: {who}, {verdict} — " + ", ".join(parts)
     print("[timing]", msg)
     state.log("warn" if t["total_ms"] > 10000 else "info", "timing", msg)
@@ -997,7 +1000,7 @@ def plate_image(day: str, name: str, user=Depends(auth.current_user)):
 def get_visits(page: int = 1, size: int = 15, status: str = "", q: str = "",
                date_from: str = "", date_to: str = "", user=Depends(auth.current_user)):
     where, params = ["1=1"], []
-    if status in ("inside", "done"):
+    if status in ("inside", "paying", "done"):
         where.append("status=?")
         params.append(status)
     if clean(q):
@@ -1011,12 +1014,18 @@ def get_visits(page: int = 1, size: int = 15, status: str = "", q: str = "",
         params.append(date_to)
     w = " AND ".join(where)
     size = min(max(size, 1), 100)
-    tot = db.one(f"SELECT COUNT(*) c, COALESCE(SUM(fee),0) s FROM visits WHERE {w}", params)
-    inside = db.one("SELECT COUNT(*) c FROM visits WHERE status='inside'")["c"]
+    # doanh thu chỉ tính lượt đã ra (lượt đang chờ thanh toán đã có phí nhưng chưa thu)
+    tot = db.one(f"SELECT COUNT(*) c, COALESCE(SUM(CASE WHEN status='done' THEN fee END),0) s FROM visits WHERE {w}",
+                 params)
+    inside = db.one("SELECT COUNT(*) c FROM visits WHERE status IN ('inside','paying')")["c"]
     rows = db.query(f"SELECT * FROM visits WHERE {w} ORDER BY id DESC LIMIT ? OFFSET ?",
                     params + [size, (max(page, 1) - 1) * size])
+    now = time.time()
     for r in rows:
         r["display"] = pretty(r["plate"])
+        if r["status"] == "inside":   # phí tạm tính nếu xe ra lúc này
+            r["est_duration_s"] = max(0, int(now - datetime.fromisoformat(r["entry_at"]).timestamp()))
+            r["est_fee"] = calc_fee(r["est_duration_s"])
     return {"items": rows, "total": tot["c"], "revenue": tot["s"], "inside": inside}
 
 
@@ -1032,12 +1041,13 @@ def get_plate_reads(limit: int = 20, user=Depends(auth.current_user)):
 def reset_visits(user=Depends(auth.require_admin)):
     """Xóa lịch sử ra vào: các lượt đã ra, mọi lần đọc biển và ảnh bằng chứng của chúng.
     Giữ lại lượt xe ĐANG trong bãi (để cổng ra còn khớp biển, tính phí)."""
-    keep = {p for r in db.query("SELECT entry_img FROM visits WHERE status='inside'")
-            if (p := r["entry_img"])}
-    n_visits = db.one("SELECT COUNT(*) c FROM visits WHERE status!='inside'")["c"]
+    # xe đang trong bãi / đang chờ thanh toán ở cổng ra: giữ lượt + ảnh
+    keep = {p for r in db.query("SELECT entry_img, exit_img FROM visits WHERE status!='done'")
+            for p in (r["entry_img"], r["exit_img"]) if p}
+    n_visits = db.one("SELECT COUNT(*) c FROM visits WHERE status='done'")["c"]
     n_reads = db.one("SELECT COUNT(*) c FROM plate_reads")["c"]
-    db.execute("UPDATE sessions SET visit_id=NULL WHERE visit_id IN (SELECT id FROM visits WHERE status!='inside')")
-    db.execute("DELETE FROM visits WHERE status!='inside'")
+    db.execute("UPDATE sessions SET visit_id=NULL WHERE visit_id IN (SELECT id FROM visits WHERE status='done')")
+    db.execute("DELETE FROM visits WHERE status='done'")
     db.execute("DELETE FROM plate_reads")
     n_img = 0
     root = config.PLATE_IMG_DIR
@@ -1089,10 +1099,11 @@ async def manual_exit(body: PlateBody, user=Depends(auth.require_admin)):
     read = {"plate": plate, "display": pretty(plate), "conf": 1.0, "reason": f"nhập tay bởi {user['sub']}",
             "image": (plates.recent[0].get("image") if plates.recent and plates.recent[0]["gate"] == "out" else None)}
     res = state.handle_exit(read, mode="manual")
-    if not res["allowed"]:
+    if not res["allowed"] and res.get("reason") != "payment":
         raise HTTPException(409, f"Không có xe {pretty(plate)} trong bãi")
+    # PAY_REQUIRED=1: lượt chuyển sang chờ thanh toán (rào vẫn đóng), mở rào ở trang Thu phí
     sent = await hub.to_pi({"type": "command", "cmd": "gate_result", "gate": "out", "result": res})
-    return {"ok": True, "pi": sent, "fee": res.get("fee")}
+    return {"ok": True, "pi": sent, "fee": res.get("fee"), "payment": res.get("reason") == "payment"}
 
 
 @app.post("/api/visits/{vid}/checkout")
@@ -1101,9 +1112,10 @@ async def checkout_visit(vid: int, user=Depends(auth.require_admin)):
     v = db.one("SELECT * FROM visits WHERE id=?", (vid,))
     if not v:
         raise HTTPException(404, "Không có lượt xe này")
-    if v["status"] != "inside":
+    if v["status"] == "done":
         raise HTTPException(409, "Lượt xe đã kết thúc")
     fee, dur = state.close_visit(v, None, "manual")
+    state._emit("payment", {"visit_id": vid})
     state.log("info", "gate_out", f"Quản lý {user['sub']} kết thúc lượt xe {pretty(v['plate'])}, "
                                   f"gửi {dur // 60} phút, phí {fee:,}đ")
     return {"ok": True, "fee": fee}
@@ -1122,6 +1134,94 @@ def edit_visit(vid: int, body: PlateBody, user=Depends(auth.require_admin)):
                (plate, f"sửa từ {v['plate']} bởi {user['sub']}", vid))
     db.execute("UPDATE sessions SET plate=? WHERE visit_id=?", (plate, vid))
     state.log("info", "plate_edit", f"Quản lý {user['sub']} sửa biển số {pretty(v['plate'])} -> {pretty(plate)}")
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------- thu phí ở cổng ra (app/payments.py)
+def _visit_out(r):
+    r["display"] = pretty(r["plate"])
+    return r
+
+
+@app.get("/api/payments")
+def get_payments(user=Depends(auth.current_user)):
+    """Phần thu phí ở trang Xe ra vào: xe đang chờ trả tiền ở cổng ra + tổng thu hôm nay."""
+    cfg = payments.load()
+    pending = [_visit_out(r) for r in db.query("SELECT * FROM visits WHERE status='paying' ORDER BY exit_req_at")]
+    for r in pending:
+        r["memo"] = payments.memo(cfg, r)
+    # "hôm nay" theo giờ máy chủ: so sánh theo ngày địa phương của exit_at (lưu UTC)
+    today = db.query("SELECT COALESCE(pay_method,'') m, COUNT(*) c, COALESCE(SUM(fee),0) s FROM visits "
+                     "WHERE status='done' AND date(exit_at, 'localtime') = date('now', 'localtime') GROUP BY m")
+    return {"required": config.PAY_REQUIRED, "pending": pending,
+            "today": {r["m"] or "auto": {"count": r["c"], "total": r["s"]} for r in today},
+            "bank": {"ready": payments.ready(cfg), "name": payments.bank_name(cfg["bank_bin"]),
+                     "account_no": cfg["account_no"], "account_name": cfg["account_name"]},
+            "pi_online": hub.pi is not None}
+
+
+@app.get("/api/payments/config")
+def get_payment_config(user=Depends(auth.current_user)):
+    return {"config": payments.load(), "banks": payments.BANKS}
+
+
+@app.put("/api/payments/config")
+def put_payment_config(body: dict = Body(...), user=Depends(auth.require_admin)):
+    try:
+        cfg = payments.validate(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    payments.save(cfg)
+    state.log("info", "payment_cfg", f"Quản lý {user['sub']} đổi tài khoản nhận tiền: "
+                                     f"{payments.bank_name(cfg['bank_bin'])} ···{cfg['account_no'][-4:]}")
+    hub.threadsafe(hub.to_dash, {"type": "payment", "data": {}})
+    return {"ok": True, "config": cfg}
+
+
+@app.get("/api/payments/{vid}/qr.svg")
+def payment_qr(vid: int, user=Depends(auth.current_user)):
+    """Mã VietQR cho đúng lượt xe: số tiền + nội dung có mã lượt và biển số (để đối chiếu khi tiền về)."""
+    cfg = payments.load()
+    if not payments.ready(cfg):
+        raise HTTPException(409, "Chưa cài tài khoản nhận tiền")
+    v = db.one("SELECT * FROM visits WHERE id=?", (vid,))
+    if not v or v["status"] != "paying":
+        raise HTTPException(404, "Lượt xe không ở trạng thái chờ thanh toán")
+    payload = payments.vietqr_payload(cfg["bank_bin"], cfg["account_no"], v["fee"], payments.memo(cfg, v))
+    try:
+        svg = payments.qr_svg(payload)
+    except ImportError:
+        raise HTTPException(500, "Thiếu thư viện tạo QR: chạy  pip install segno  rồi khởi động lại server")
+    return Response(svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+class PayBody(BaseModel):
+    method: str   # transfer | cash
+
+
+@app.post("/api/payments/{vid}/confirm")
+async def confirm_payment(vid: int, body: PayBody, user=Depends(auth.current_user)):
+    """Nhân viên thu ngân (cả tài khoản nhân viên) xác nhận đã nhận tiền -> kết thúc lượt, mở rào cổng ra."""
+    if body.method not in payments.METHODS:
+        raise HTTPException(400, "Hình thức thanh toán không hợp lệ")
+    try:
+        res = state.confirm_payment(vid, body.method, user["sub"])
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    sent = await hub.to_pi({"type": "command", "cmd": "gate_result", "gate": "out", "result": res})
+    if not sent:
+        state.log("warn", "barrier", f"Đã thu tiền xe {pretty(res['plate'])} nhưng Raspberry Pi offline — mở rào bằng tay")
+    return {"ok": True, "pi": sent, "fee": res["fee"]}
+
+
+@app.post("/api/payments/{vid}/cancel")
+def cancel_payment(vid: int, user=Depends(auth.current_user)):
+    try:
+        state.cancel_payment(vid, user["sub"])
+    except ValueError as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 

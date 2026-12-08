@@ -106,6 +106,9 @@ PLATE_CONFIRM = max(1, int(_env("PLATE_CONFIRM", "2")))  # số ảnh đọc ra 
 PLATE_REQUIRED = _env("PLATE_REQUIRED", "1") == "1"
 PLATE_MATCH_DIST = int(_env("PLATE_MATCH_DIST", "1"))  # cổng ra: chấp nhận lệch tối đa n ký tự so với lúc vào
 PLATE_IMG_DIR = DATA_DIR / "plates"                     # ảnh bằng chứng mỗi lượt đọc
+# 1 = cổng ra: đọc đúng biển xong phải THANH TOÁN (nhân viên xác nhận trên trang Thu phí) rồi mới mở rào
+# 0 = như cũ: khớp biển là mở rào, phí chỉ ghi lại
+PAY_REQUIRED = _env("PAY_REQUIRED", "1") == "1"
 
 # --- Nghiệp vụ ---
 RESERVE_TIMEOUT = int(_env("RESERVE_TIMEOUT", "90"))  # giây giữ chỗ cho xe vừa vào

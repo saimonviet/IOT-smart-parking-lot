@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { Car, ChevronLeft, ChevronRight, LogIn, LogOut, Pencil, ScanLine, Search, Trash2, X } from 'lucide-react'
+import { Car, ChevronLeft, ChevronRight, LogIn, LogOut, Pencil, ScanLine, Search, Settings, Trash2, X } from 'lucide-react'
+import { BankForm, PAY_TEXT, PaymentSection } from '../components/Payment.jsx'
 import { api, tokenUrl } from '../api'
 import { useAuth } from '../App.jsx'
 import { useLayout } from '../useLayout'
@@ -31,7 +32,9 @@ function ManualGate({ isAdmin, preset, onDone }) {
     setBusy(true)
     try {
       const r = await api(gate === 'in' ? '/visits/manual-entry' : '/visits/manual-exit', { method: 'POST', body: { plate } })
-      setMsg({ ok: true, text: gate === 'in' ? `Đã cho vào, chỉ định ô ${r.slot}` : `Đã cho ra, phí ${money(r.fee)}` + (r.pi ? '' : ' (Pi offline — mở rào tay)') })
+      setMsg({ ok: true, text: gate === 'in' ? `Đã cho vào, chỉ định ô ${r.slot}`
+        : r.payment ? `Phí ${money(r.fee)} — thu tiền ở mục Chờ thanh toán phía trên, xác nhận xong rào mới mở`
+          : `Đã cho ra, phí ${money(r.fee)}` + (r.pi ? '' : ' (Pi offline — mở rào tay)') })
       setPlate('')
       onDone()
     } catch (err) {
@@ -67,7 +70,7 @@ function ManualGate({ isAdmin, preset, onDone }) {
 }
 
 export default function Vehicles() {
-  const { plateTick, state } = useOutletContext()
+  const { plateTick, payTick, state } = useOutletContext()
   const { user } = useAuth()
   const isAdmin = user.role === 'admin'
   const { label } = useLayout()
@@ -80,6 +83,8 @@ export default function Vehicles() {
   const [reload, setReload] = useState(0)
   const [err, setErr] = useState(null)
   const [done, setDone] = useState(null)
+  const [pay, setPay] = useState(null)
+  const [showBank, setShowBank] = useState(false)
 
   useEffect(() => {
     let alive = true
@@ -87,7 +92,19 @@ export default function Vehicles() {
     api('/visits?' + q).then((d) => alive && setData(d)).catch((e) => setErr(e.message))
     api('/plate-reads?limit=8').then((d) => alive && setReads(d)).catch(() => {})
     return () => { alive = false }
-  }, [page, filters, plateTick, reload])
+  }, [page, filters, plateTick, payTick, reload])
+
+  useEffect(() => {
+    let alive = true
+    api('/payments').then((d) => alive && setPay(d)).catch((e) => setErr(e.message))
+    return () => { alive = false }
+  }, [plateTick, payTick, reload])
+
+  // phí tạm tính của xe trong bãi tăng theo thời gian -> tải lại mỗi 30 s
+  useEffect(() => {
+    const t = setInterval(() => setReload((n) => n + 1), 30000)
+    return () => clearInterval(t)
+  }, [])
 
   const set = (k) => (e) => { setPage(1); setFilters({ ...filters, [k]: e.target.value }) }
   const pages = data ? Math.max(1, Math.ceil(data.total / SIZE)) : 1
@@ -97,6 +114,15 @@ export default function Vehicles() {
     setErr(null)
     setDone(null)
     try { await fn(); setReload((n) => n + 1) } catch (e) { setErr(e.message) }
+  }
+  const payAct = async (fn) => {
+    setErr(null)
+    setDone(null)
+    try {
+      const r = await fn()
+      if (r?.fee != null) setDone(r.pi ? `Đã thu ${money(r.fee)} — đã mở rào cổng ra` : `Đã thu ${money(r.fee)} nhưng Raspberry Pi offline: mở rào bằng tay ở trang Thiết bị`)
+      setReload((n) => n + 1)
+    } catch (e) { setErr(e.message) }
   }
   const edit = (v) => {
     const p = window.prompt(`Sửa biển số lượt #${v.id}`, fmtPlate(v.plate))
@@ -122,13 +148,16 @@ export default function Vehicles() {
     <>
       <div className="page-head">
         <div>
-          <h2>Xe ra vào</h2>
-          <p className="muted">Mỗi xe được đọc biển số ở cổng vào và cổng ra. Phí tính từ lúc qua cổng vào đến lúc qua cổng ra.</p>
+          <h2>Xe ra vào & thu phí</h2>
+          <p className="muted">Mỗi xe được đọc biển số ở cổng vào và cổng ra. Phí tính từ lúc qua cổng vào; ở cổng ra thu tiền (QR hoặc tiền mặt), xác nhận xong rào mới mở.</p>
         </div>
         {isAdmin && (
-          <button className="btn btn-danger" onClick={resetHistory} title="Xóa lượt đã ra + lần đọc biển; giữ xe đang trong bãi">
-            <Trash2 size={16} /> Xóa lịch sử ra vào
-          </button>
+          <div className="btn-row">
+            <button className="btn" onClick={() => setShowBank((s) => !s)}><Settings size={16} /> Tài khoản nhận tiền</button>
+            <button className="btn btn-danger" onClick={resetHistory} title="Xóa lượt đã ra + lần đọc biển; giữ xe đang trong bãi">
+              <Trash2 size={16} /> Xóa lịch sử ra vào
+            </button>
+          </div>
         )}
       </div>
 
@@ -140,6 +169,12 @@ export default function Vehicles() {
       )}
       {err && <div className="notice">{err}</div>}
       {done && <div className="notice notice-ok">{done}</div>}
+
+      {showBank && isAdmin && (
+        <BankForm onClose={() => setShowBank(false)}
+          onSaved={() => { setShowBank(false); setDone('Đã lưu tài khoản nhận tiền'); setReload((n) => n + 1) }} />
+      )}
+      <PaymentSection data={pay} isAdmin={isAdmin} label={label} onAct={payAct} onView={setViewer} />
 
       <div className="grid-plates">
         <section className="card">
@@ -188,6 +223,7 @@ export default function Vehicles() {
           <select value={filters.status} onChange={set('status')}>
             <option value="">Tất cả</option>
             <option value="inside">Đang trong bãi</option>
+            <option value="paying">Chờ thanh toán</option>
             <option value="done">Đã ra</option>
           </select>
         </label>
@@ -217,12 +253,16 @@ export default function Vehicles() {
                 <td>{fmtTime(v.entry_at)}</td>
                 <td>{v.slot_id ? <span className="slot-chip">{label(v.slot_id)}</span> : <span className="muted">—</span>}</td>
                 <td><Thumb path={v.exit_img} onOpen={setViewer} /></td>
-                <td>{v.exit_at ? fmtTime(v.exit_at) : <span className="badge badge-occupied">Trong bãi</span>}</td>
-                <td>{fmtDuration(v.duration_s)}</td>
-                <td>{v.fee != null ? money(v.fee) : '—'}{v.exit_mode === 'manual' && <div className="muted small">xác nhận tay</div>}</td>
+                <td>{v.exit_at ? fmtTime(v.exit_at)
+                  : v.status === 'paying' ? <span className="badge badge-reserved">Chờ thanh toán</span>
+                    : <span className="badge badge-occupied">Trong bãi</span>}</td>
+                <td>{fmtDuration(v.duration_s ?? v.est_duration_s)}</td>
+                <td>{v.fee != null ? money(v.fee) : v.est_fee != null ? <span className="muted" title="Phí nếu xe ra lúc này">~{money(v.est_fee)}</span> : '—'}
+                  {v.pay_method && <div className="muted small">{PAY_TEXT[v.pay_method] ?? v.pay_method}</div>}
+                  {!v.pay_method && v.exit_mode === 'manual' && <div className="muted small">xác nhận tay</div>}</td>
                 <td className="actions">
                   {isAdmin && <button className="icon-btn" title="Sửa biển số" onClick={() => edit(v)}><Pencil size={15} /></button>}
-                  {isAdmin && v.status === 'inside' && <button className="icon-btn" title="Kết thúc lượt (tính phí)" onClick={() => checkout(v)}><LogOut size={15} /></button>}
+                  {isAdmin && v.status !== 'done' && <button className="icon-btn" title="Kết thúc lượt (tính phí)" onClick={() => checkout(v)}><LogOut size={15} /></button>}
                 </td>
               </tr>
             ))}

@@ -8,6 +8,7 @@ export function useLive() {
   const [events, setEvents] = useState([])
   const [plateTick, setPlateTick] = useState(0) // tăng mỗi lần đọc biển số -> trang Xe ra vào tải lại
   const [lastPlate, setLastPlate] = useState(null)
+  const [payTick, setPayTick] = useState(0) // xe chờ thanh toán / vừa thanh toán -> trang Thu phí tải lại
   const [connected, setConnected] = useState(false)
   const wsRef = useRef(null)
 
@@ -27,6 +28,7 @@ export function useLive() {
         else if (msg.type === 'event') setEvents((prev) => [{ id: Math.random(), ...msg.data }, ...prev].slice(0, 60))
         else if (msg.type === 'layout') reloadLayout().catch(() => {})
         else if (msg.type === 'plate') { setLastPlate(msg.data); setPlateTick((n) => n + 1) }
+        else if (msg.type === 'payment') setPayTick((n) => n + 1)
       }
       ws.onclose = () => {
         setConnected(false)
@@ -41,5 +43,5 @@ export function useLive() {
     }
   }, [])
 
-  return { state, events, connected, plateTick, lastPlate }
+  return { state, events, connected, plateTick, lastPlate, payTick }
 }

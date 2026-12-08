@@ -35,6 +35,7 @@ export default function App() {
         <Route element={user ? <Layout /> : <Navigate to="/login" replace />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/vehicles" element={<Vehicles />} />
+          <Route path="/payments" element={<Navigate to="/vehicles" replace />} />
           <Route path="/history" element={<History />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/devices" element={<Devices />} />

@@ -37,4 +37,5 @@ export const READ_RESULT = {
   denied_duplicate: ['Trùng xe trong bãi', 'badge-occupied'],
   denied_nomatch: ['Không có lượt vào', 'badge-occupied'],
   denied_full: ['Bãi đầy', 'badge-reserved'],
+  awaiting_payment: ['Chờ thanh toán', 'badge-reserved'],
 }

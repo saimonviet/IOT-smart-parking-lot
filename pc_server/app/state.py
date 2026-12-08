@@ -165,7 +165,8 @@ class LotState:
 
     def inside_visit(self, plate, exact_only=False):
         """Lượt xe đang trong bãi khớp biển số; cho phép lệch PLATE_MATCH_DIST ký tự nếu chỉ có đúng 1 ứng viên."""
-        rows = db.query("SELECT * FROM visits WHERE status='inside' ORDER BY id DESC")
+        # 'paying' = xe đã tới cổng ra, đang chờ trả tiền: vẫn coi là còn trong bãi
+        rows = db.query("SELECT * FROM visits WHERE status IN ('inside','paying') ORDER BY id DESC")
         exact = [r for r in rows if r["plate"] == plate]
         if exact or exact_only:
             return exact[0] if exact else None
@@ -241,6 +242,8 @@ class LotState:
                 self.log("warn", "plate_nomatch", f"Cổng ra: xe {pretty(plate)} không có lượt vào, vẫn cho ra")
                 self._record_read("out", read, "allowed")
                 return {"allowed": True, "screen": {**bye, "lines": [pretty(plate)]}}
+            if config.PAY_REQUIRED:
+                return self._ask_payment(visit, read, plate, mode)
             fee, dur = self.close_visit(visit, read, mode)
             self._record_read("out", read, "allowed", visit["id"])
             fix = f" (lúc vào đọc {pretty(visit['plate'])})" if visit["plate"] != plate else ""
@@ -249,13 +252,71 @@ class LotState:
             return {"allowed": True, "plate": visit["plate"], "fee": fee, "duration_s": dur,
                     "screen": {**bye, "lines": [pretty(visit["plate"]), f"Phi {fee:,}d".replace(",", ".")]}}
 
+    # ---------- thu phí ở cổng ra ----------
+    @staticmethod
+    def _pay_screen(visit):
+        fee = f"Phi {visit['fee']:,}d".replace(",", ".")
+        return {"title": "MOI THANH TOAN", "lines": [pretty(visit["plate"]), fee, "Quet QR tai quay"], "arrow": "none"}
+
+    def _ask_payment(self, visit, read, plate, mode):
+        """Biển khớp lượt vào: tính phí, chuyển lượt sang 'paying' và GIỮ rào đóng tới khi nhân viên xác nhận đã thu."""
+        if visit["status"] == "paying":
+            # xe lùi ra rồi tới lại cổng (hoặc đọc lại biển) khi chưa trả: giữ nguyên số tiền đã báo / mã QR đã in
+            self._record_read("out", read, "awaiting_payment", visit["id"])
+            return {"allowed": False, "reason": "payment", "plate": visit["plate"], "fee": visit["fee"],
+                    "visit_id": visit["id"], "screen": self._pay_screen(visit)}
+        dur = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(visit["entry_at"])).total_seconds()))
+        fee = calc_fee(dur)
+        db.execute("UPDATE visits SET status='paying', exit_req_at=?, exit_img=?, exit_conf=?, duration_s=?, fee=?, "
+                   "exit_mode=? WHERE id=?",
+                   (db.now_iso(), read.get("image"), read.get("conf"), dur, fee, mode, visit["id"]))
+        visit = {**visit, "status": "paying", "fee": fee, "duration_s": dur}
+        self._record_read("out", read, "awaiting_payment", visit["id"])
+        fix = f" (lúc vào đọc {pretty(visit['plate'])})" if visit["plate"] != plate else ""
+        self.log("info", "pay_wait", f"Xe {pretty(plate)} tới cổng ra{fix}, gửi {dur // 60} phút, "
+                                     f"phí {fee:,}đ — chờ thanh toán")
+        self._emit("payment", {"visit_id": visit["id"]})
+        return {"allowed": False, "reason": "payment", "plate": visit["plate"], "fee": fee, "visit_id": visit["id"],
+                "duration_s": dur, "screen": self._pay_screen(visit)}
+
+    def confirm_payment(self, vid, method, who):
+        """Nhân viên xác nhận đã thu tiền -> kết thúc lượt; trả về kết quả 'cho ra' để gửi Pi mở rào."""
+        with self.lock:
+            v = db.one("SELECT * FROM visits WHERE id=?", (vid,))
+            if not v:
+                raise LookupError("Không có lượt xe này")
+            if v["status"] != "paying":
+                raise ValueError("Lượt xe này không ở trạng thái chờ thanh toán" if v["status"] == "inside"
+                                 else "Lượt xe này đã thanh toán / đã ra")
+            now = db.now_iso()
+            db.execute("UPDATE visits SET status='done', exit_at=?, pay_method=?, paid_at=?, paid_by=? WHERE id=?",
+                       (now, method, now, who, vid))
+            how = {"transfer": "chuyển khoản", "cash": "tiền mặt"}.get(method, method)
+            self.log("info", "gate_out", f"Xe {pretty(v['plate'])} đã thanh toán {v['fee']:,}đ ({how}, {who} xác nhận)"
+                                         f" — mở rào ra")
+            self._emit("payment", {"visit_id": vid})
+            return {"allowed": True, "plate": v["plate"], "fee": v["fee"], "duration_s": v["duration_s"],
+                    "screen": {"title": "Hen gap lai!", "lines": [pretty(v["plate"]), "Da thanh toan"], "arrow": "none"}}
+
+    def cancel_payment(self, vid, who):
+        """Xe chưa trả mà quay lại bãi / bấm nhầm: đưa lượt về 'trong bãi', lần ra sau tính phí lại từ đầu."""
+        with self.lock:
+            v = db.one("SELECT * FROM visits WHERE id=?", (vid,))
+            if not v or v["status"] != "paying":
+                raise ValueError("Lượt xe này không ở trạng thái chờ thanh toán")
+            db.execute("UPDATE visits SET status='inside', exit_req_at=NULL, exit_img=NULL, exit_conf=NULL, "
+                       "duration_s=NULL, fee=NULL, exit_mode=NULL WHERE id=?", (vid,))
+            self.log("warn", "pay_cancel", f"{who} hủy thu phí xe {pretty(v['plate'])} — xe vẫn tính là trong bãi")
+            self._emit("payment", {"visit_id": vid})
+
     def close_visit(self, visit, read=None, mode="auto"):
         entry = datetime.fromisoformat(visit["entry_at"])
         dur = max(0, int((datetime.now(timezone.utc) - entry).total_seconds()))
         fee = calc_fee(dur)
-        db.execute("UPDATE visits SET exit_at=?, exit_img=?, exit_conf=?, duration_s=?, fee=?, status='done', "
-                   "exit_mode=? WHERE id=?",
-                   (db.now_iso(), (read or {}).get("image"), (read or {}).get("conf"), dur, fee, mode, visit["id"]))
+        db.execute("UPDATE visits SET exit_at=?, exit_img=COALESCE(?, exit_img), exit_conf=COALESCE(?, exit_conf), "
+                   "duration_s=?, fee=?, status='done', exit_mode=?, pay_method=COALESCE(pay_method, ?) WHERE id=?",
+                   (db.now_iso(), (read or {}).get("image"), (read or {}).get("conf"), dur, fee, mode,
+                    "manual" if mode == "manual" else None, visit["id"]))
         return fee, dur
 
     # ---------- xuất dữ liệu ----------

@@ -288,6 +288,19 @@ Test camera + động cơ bước từ máy tính: `python tools/plate_cam_test.
 
 Chạy thử không cần ESP32: `$env:PLATE_CAM_URL="D:\model_training\data\plates\det\images\test"` — mỗi lượt xe dùng ảnh tiếp theo.
 
+## Thu phí ở cổng ra (trang *Xe ra vào & thu phí*)
+
+Xe tới cổng ra, biển khớp một lượt trong bãi → server tính phí, chuyển lượt sang **chờ thanh toán** và **giữ rào đóng**
+(màn hình Pi: *MOI THANH TOAN*, biển số, số tiền). Trang **Xe ra vào & thu phí** (mục *Chờ thanh toán*) hiện xe đó kèm ảnh vào/ra, thời gian gửi, số tiền và
+**mã VietQR** (chuẩn NAPAS 247, tạo ngay trên server bằng thư viện `segno`, không gọi dịch vụ ngoài) có sẵn số tiền và nội dung
+`GUIXE <mã lượt> <biển số>`. Nhân viên thấy tiền về (hoặc thu tiền mặt) → bấm **Đã nhận chuyển khoản** / **Thu tiền mặt** →
+lượt kết thúc và server gửi Pi lệnh mở rào cổng ra. **Hủy** = xe quay lại bãi, lần ra sau tính phí lại.
+
+- Quản lý cài tài khoản nhận tiền một lần: *Xe ra vào & thu phí → Tài khoản nhận tiền* (ngân hàng, số tài khoản, tên chủ TK). Lưu ở `data/payment.json`.
+- Tài khoản *nhân viên* cũng xác nhận thu tiền được (thu ngân); ai xác nhận được ghi lại trong lượt xe.
+- Server **không tự biết** tiền đã về tài khoản: cần nhân viên đối chiếu thông báo ngân hàng rồi bấm xác nhận.
+- `PAY_REQUIRED=0` = tắt bước này (khớp biển là mở rào như trước, phí chỉ ghi lại).
+
 ## Thứ tự làm đề xuất
 
 1. **PC trước**: chạy `scripts\demo.ps1`, xem dashboard, thử các trang.

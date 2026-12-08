@@ -412,3 +412,26 @@ td.actions .icon-btn { display: inline-grid; }
 .test-result img { width: 100%; border-radius: 10px; border: 1px solid var(--card-b); }
 @media (max-width: 1280px) { .grid-hw { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 1050px) { .grid-hw, .grid-ai { grid-template-columns: 1fr; } }
+
+/* ---------- Thu phí ---------- */
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.pay-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: end; }
+.pay-card { display: grid; grid-template-columns: minmax(0, 1.3fr) auto minmax(190px, .8fr); gap: 20px; align-items: center; padding: 16px; border: 1px solid #f59e0b55; background: #f59e0b0a; border-radius: 14px; }
+.pay-card + .pay-card { margin-top: 12px; }
+.pay-plate { display: flex; align-items: center; gap: 10px; }
+.plate-lg { font-size: 22px; padding: 4px 14px; }
+.pay-fee { font-size: 30px; font-weight: 800; color: #fbbf24; margin: 8px 0; font-variant-numeric: tabular-nums; }
+.pay-dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0 0 10px; font-size: 13px; }
+.pay-dl dt { color: var(--muted); }
+.pay-dl dd { margin: 0; }
+.pay-thumbs { display: flex; gap: 10px; }
+.pay-thumbs figure { margin: 0; text-align: center; }
+.empty-thumb { display: grid; place-items: center; color: var(--muted); cursor: default; }
+.pay-qr { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+.pay-qr img { width: 220px; height: 220px; background: #fff; border-radius: 12px; padding: 4px; }
+.pay-qr code { color: var(--text); }
+.pay-noqr { width: 220px; display: grid; place-items: center; gap: 8px; padding: 30px 10px; border: 1px dashed var(--card-b); border-radius: 12px; }
+.pay-actions { display: flex; flex-direction: column; gap: 8px; }
+@media (max-width: 1100px) { .pay-card { grid-template-columns: 1fr; justify-items: start; } .grid-2 { grid-template-columns: 1fr; } }
+.pay-alert { border-color: #f59e0b88; box-shadow: 0 0 0 1px #f59e0b44, 0 10px 30px #0004; }
+.empty.small { padding: 18px; }
