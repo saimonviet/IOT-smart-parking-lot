@@ -63,7 +63,14 @@ def load_folder_dataset(root):
 
 
 def _key(p):
-    return os.path.normcase(os.path.abspath(p))
+    """Khóa của ảnh trong cache: đường dẫn tương đối tính từ thư mục bộ dữ liệu (cnr-ext/... hoặc cnrpark/...),
+    chữ thường, dấu '/' -> cùng một cache dùng được trên Windows, Linux và Kaggle dù dữ liệu nằm ở đâu."""
+    s = str(p).replace("\\", "/").lower()
+    for marker in ("/cnr-ext/", "/cnrpark/"):
+        i = s.rfind(marker)
+        if i >= 0:
+            return s[i + 1:]
+    return s
 
 
 class JpegStore:

@@ -103,6 +103,21 @@ Sinh lại bằng `python make_team_notebooks.py` (sửa mã trong file .py này
 - Thời gian ước tính trên RTX 3050 Ti 4 GB: nb1 ~13–14 giờ (YOLO11s chậm nhất), nb2 + nb3 ~2–3 giờ, nb4 ~1 giờ.
   Windows: notebook ô trống dùng ít worker nạp dữ liệu (mỗi worker ~650 MB RAM).
 
+### Chạy 4 notebook trên Kaggle
+
+Ba dataset **riêng tư** (gom trong `kaggle_upload/`, đẩy lên bằng `kaggle datasets create`):
+
+| Dataset | Nội dung | Dùng cho |
+|---|---|---|
+| `iot-parking-code` | `parking_lib.py`, `plate_lib.py`, `download_dataset.py`, `yolo11n/11s/26n.pt`, `plate_det.pt` (mô hình server) | cả 4 notebook |
+| `iot-parking-occupancy` | `cache/` (157.549 ảnh ô đỗ gói trong `patches.bin`, khóa tương đối) + `CNR-EXT/LABELS/` | nb2, nb3 |
+| `iot-parking-plates` | `det/` (ảnh + nhãn YOLO), `ocr/` (biển đã cắt + csv), `generator/` (font sinh biển) | nb1, nb4 |
+
+Trên Kaggle: **New Notebook → File → Import Notebook** (chọn file `nbX_*.ipynb`) → **Settings: Accelerator = GPU T4, Internet = On**
+→ **Add Input** các dataset ở bảng trên → **Save Version → Save & Run All**. Kết quả nằm trong tab **Output** (`results/<notebook>/`).
+Ô đầu mỗi notebook tự tìm dữ liệu trong `/kaggle/input`, chép mã nguồn vào `/kaggle/working`, cài `ultralytics==8.4.210` / `optuna`.
+Một phiên Kaggle tối đa 12 giờ: nb1 có thể chạy từng phần bằng cách sửa danh sách `MODELS` ở ô cấu hình.
+
 ## Dùng mô hình trong server
 
 ```powershell

@@ -33,6 +33,25 @@ def clean(text):
     return re.sub(r"[^0-9A-Z]", "", str(text).upper())
 
 
+TO_DIGIT = {"O": "0", "D": "0", "Q": "0", "U": "0", "I": "1", "L": "1", "J": "1", "Z": "2", "B": "8",
+            "S": "5", "G": "6", "T": "7", "A": "4"}
+TO_LETTER = {"0": "D", "8": "B", "5": "S", "6": "G", "2": "Z", "1": "T", "4": "A", "7": "T"}
+
+
+def fix_plate(text):
+    """Sửa nhầm chữ/số theo vị trí — GIỐNG HỆT pc_server/app/plates.py (dùng khi không có mã server, vd. trên Kaggle)."""
+    t = list(clean(text))
+    if len(t) < 7:
+        return "".join(t)
+    for i in (0, 1):
+        t[i] = TO_DIGIT.get(t[i], t[i])
+    t[2] = TO_LETTER.get(t[2], t[2])
+    tail = 5 if len(t) == 9 else 4
+    for i in range(max(3, len(t) - tail), len(t)):
+        t[i] = TO_DIGIT.get(t[i], t[i])
+    return "".join(t)
+
+
 def is_valid(plate):
     return bool(PLATE_RE.match(plate or ""))
 

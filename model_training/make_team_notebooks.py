@@ -41,6 +41,30 @@ EXPORT_TO_SERVER = os.getenv("EXPORT_TO_SERVER") == "1" and not SMOKE
 '''
 
 
+KAGGLE_SETUP = r"""
+# Kaggle: dữ liệu nằm ở /kaggle/input (chỉ đọc), kết quả ghi vào /kaggle/working (tab Output).
+# Cần: Accelerator = GPU, Internet = On, và Add Input các dataset của nhóm (xem README). Máy cá nhân: ô này không làm gì.
+import os, sys, shutil, subprocess
+from pathlib import Path
+
+KAGGLE = Path("/kaggle/input").is_dir()
+
+def kaggle_find(name):
+    # file/thư mục `name` đầu tiên trong /kaggle/input (dataset có thể nằm ở /kaggle/input/<tên> hoặc sâu hơn)
+    return next(Path("/kaggle/input").rglob(name), None) if KAGGLE else None
+
+if KAGGLE:
+    os.chdir("/kaggle/working")
+    code = kaggle_find("parking_lib.py")
+    assert code is not None, "Chưa Add Input dataset mã nguồn (iot-parking-code)"
+    for f in list(code.parent.glob("*.py")) + list(code.parent.glob("*.pt")):
+        shutil.copy(f, Path.cwd() / f.name)
+    sys.path.insert(0, str(Path.cwd()))
+    PIP
+print("Kaggle:", KAGGLE, "| thư mục làm việc:", Path.cwd())
+"""
+
+
 # ============================================================ NB1: YOLO phát hiện biển số
 def nb_yolo():
     nb = NB()
@@ -62,10 +86,13 @@ thì lấy mô hình nhanh hơn.
 
 Dữ liệu: `python prepare_plates.py` (VNLP + LP_detection, 2 lớp `plate_1row` / `plate_2row`).
 Bị ngắt giữa chừng: chạy lại notebook sẽ train tiếp từ `last.pt` của mô hình đang dở.
+
+**Trên Kaggle** (GPU T4, Internet On): Add Input 2 dataset `iot-parking-code` và `iot-parking-plates`.
+Một phiên Kaggle tối đa 12 giờ: nếu không kịp cả 3 mô hình, sửa `MODELS` trong ô cấu hình để chạy từng phần.
 """)
+    nb.code(KAGGLE_SETUP.replace("PIP", 'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "ultralytics==8.4.210"], check=True)'))
     nb.code(r'''
-import json, os, shutil, sys, time
-from pathlib import Path
+import json, time
 import cv2, yaml
 import matplotlib.pyplot as plt
 import numpy as np
@@ -76,15 +103,21 @@ from ultralytics import YOLO
 
 NB_NAME = "nb1_bienso_yolo"
 ''' + COMMON_PATHS + r'''
-P = ROOT / "data" / "plates"
-DET_YAML = P / "det" / "plates.yaml"
+if KAGGLE:   # dataset chỉ đọc: viết lại plates.yaml trỏ tới thư mục ảnh trên Kaggle
+    P = kaggle_find("plates.yaml").parent.parent
+    DET_YAML = RES / "plates.yaml"
+    DET_YAML.write_text(yaml.safe_dump({**yaml.safe_load((P / "det" / "plates.yaml").read_text()), "path": str(P / "det")}))
+else:
+    P = ROOT / "data" / "plates"
+    DET_YAML = P / "det" / "plates.yaml"
 assert DET_YAML.exists(), "Chưa có dữ liệu: chạy python prepare_plates.py"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+MODELS = ["yolo11n.pt", "yolo11s.pt", "yolo26n.pt"]   # Kaggle hết giờ: chạy từng phần, vd. ["yolo11s.pt"]
 CFG = dict(
-    models=["yolo11n.pt", "yolo11s.pt", "yolo26n.pt"],
+    models=MODELS,
     epochs=1 if SMOKE else 40,
     fraction=0.05 if SMOKE else 1.0,
-    imgsz=640, batch=16,           # vừa GPU 4 GB; hết bộ nhớ thì giảm 8
+    imgsz=640, batch=32 if KAGGLE else 16,   # T4 16 GB: 32; GPU 4 GB: 16 (hết bộ nhớ thì giảm 8)
     patience=15, workers=min(6, os.cpu_count() or 2), seed=42,
     robust_images=30 if SMOKE else 400,
 )
@@ -228,31 +261,8 @@ else:
 
 
 # ============================================================ NB2 / NB3: phân loại ô trống
-OCC_KAGGLE = r'''
-# Kaggle: chép code từ Dataset đính kèm vào /tmp/parking, tải CNRPark+EXT (~500 MB, cần bật Internet) và làm việc tại đó.
-# Chạy trên máy cá nhân: ô này không làm gì.
-import os, sys, shutil
-from pathlib import Path
+OCC_PIP = 'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "optuna"], check=True)'
 
-KAGGLE = Path("/kaggle/input").is_dir()
-if KAGGLE:
-    WORKDIR = Path("/tmp/parking"); WORKDIR.mkdir(exist_ok=True)
-    code = next(Path("/kaggle/input").rglob("parking_lib.py")).parent
-    for f in ("parking_lib.py", "download_dataset.py"):
-        shutil.copy(code / f, WORKDIR / f)
-    os.chdir(WORKDIR); sys.path.insert(0, str(WORKDIR))
-    if not (WORKDIR / "data" / "CNR-EXT" / "LABELS").is_dir():
-        import download_dataset as dd
-        dd.DATA.mkdir(exist_ok=True)
-        for name, folder in dd.FILES.items():
-            dd.extract(dd.download(name), folder)
-        shutil.rmtree(dd.DATA / "raw", ignore_errors=True)
-    try:
-        import optuna
-    except ImportError:
-        import subprocess; subprocess.run([sys.executable, "-m", "pip", "install", "-q", "optuna"], check=True)
-print("Kaggle:", KAGGLE, "| thư mục làm việc:", Path.cwd())
-'''
 
 
 def nb_occ(fname, nb_name, member, archs, titles):
@@ -272,9 +282,11 @@ Bốn mô hình phân loại ô đỗ được chia cho 2 notebook (mỗi notebo
 mAlexNet (mô hình cơ sở của bài báo CNRPark) có F1 thấp nhất ở bước sàng lọc nên không đưa vào.
 Cuối notebook có bảng tổng hợp cả 4 mô hình (đọc kết quả của notebook còn lại nếu đã chạy).
 
-> Chạy `python download_dataset.py` rồi `python build_cache.py` trước. Trên Kaggle: ô đầu tiên tự tải dữ liệu.
+> Máy cá nhân: chạy `python download_dataset.py` rồi `python build_cache.py` trước.
+> **Kaggle** (GPU T4, Internet On): Add Input `iot-parking-code` và `iot-parking-occupancy` (cache ảnh + nhãn CNR-EXT).
+> Không có dataset `iot-parking-occupancy` thì notebook tự tải CNRPark+EXT từ trang gốc (~1 GB, chậm hơn).
 """)
-    nb.code(OCC_KAGGLE)
+    nb.code(KAGGLE_SETUP.replace("PIP", OCC_PIP))
     nb.code(r'''
 import json, time, math, random, copy, gc, warnings
 import numpy as np
@@ -292,9 +304,18 @@ plt.rcParams.update({"figure.dpi": 110, "axes.titleweight": "bold"})
 NB_NAME = "''' + nb_name + r'''"
 ARCHS = ''' + repr(archs) + r'''
 ''' + COMMON_PATHS + r'''
-if KAGGLE:
-    RES = Path("/kaggle/working") / "results" / NB_NAME; RES.mkdir(parents=True, exist_ok=True)
 DATA = ROOT / "data"
+if KAGGLE:
+    idx = kaggle_find("index.npz")
+    if idx is not None:                       # dataset iot-parking-occupancy: cache/ + CNR-EXT/LABELS
+        DATA = idx.parent.parent
+    elif not (DATA / "CNR-EXT" / "LABELS").is_dir():   # không có dataset: tải bản gốc (~1 GB)
+        import download_dataset as dd
+        dd.DATA.mkdir(exist_ok=True)
+        for name, folder in dd.FILES.items():
+            dd.extract(dd.download(name), folder)
+        shutil.rmtree(dd.DATA / "raw", ignore_errors=True)
+print("Dữ liệu:", DATA)
 CFG = dict(
     img_size=128, batch=256, seed=42,
     # Windows tạo worker bằng spawn: mỗi worker nạp lại torch (~650 MB RAM) -> ít worker, chỉ loader train giữ worker sống
@@ -317,7 +338,7 @@ print("Mô hình của notebook này:", ARCHS)
 ''')
     nb.md("## 1. Dữ liệu CNRPark+EXT")
     nb.code(r'''
-CNR = DATA / "CNR-EXT"
+CNR = DATA / "CNR-EXT" if (DATA / "CNR-EXT" / "LABELS").is_dir() else kaggle_find("LABELS").parent
 train_df = pl.load_cnr_split(CNR, CNR / "LABELS" / "train.txt")
 val_df   = pl.load_cnr_split(CNR, CNR / "LABELS" / "val.txt")
 test_df  = pl.load_cnr_split(CNR, CNR / "LABELS" / "test.txt")
@@ -526,10 +547,13 @@ def nb_ocr():
   nhỏ/mờ/nghiêng/nén của ESP32-CAM).
 - Đánh giá: tập test VNLP, tập tổng hợp cố định, biển 1 dòng / 2 dòng, ngưỡng tin cậy, và **toàn quy trình** ảnh gốc → chuỗi
   biển với mô hình YOLO của **Notebook 1** (`results/team/nb1_bienso_yolo/plate_det.pt`; chưa có thì dùng `models/plate_det.pt`).
+
+**Trên Kaggle** (GPU T4, Internet On): Add Input `iot-parking-code` (có sẵn `plate_det.pt` đang dùng trên server) và
+`iot-parking-plates`.
 """)
+    nb.code(KAGGLE_SETUP.replace("PIP", 'subprocess.run([sys.executable, "-m", "pip", "install", "-q", "ultralytics==8.4.210"], check=True)'))
     nb.code(r'''
-import json, os, random, shutil, sys, time
-from pathlib import Path
+import json, random, time
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
@@ -543,15 +567,16 @@ import plate_lib as L
 
 NB_NAME = "nb4_bienso_crnn"
 ''' + COMMON_PATHS + r'''
-P = ROOT / "data" / "plates"
+P = kaggle_find("plates.yaml").parent.parent if KAGGLE else ROOT / "data" / "plates"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 CFG = dict(epochs=2 if SMOKE else 40, batch=256, lr=2e-3, synth_per_epoch=2000 if SMOKE else 40000,
            real_limit=2000 if SMOKE else None, width=1.0, patience=8, seed=42,
            workers=4 if os.name == "nt" else min(6, os.cpu_count() or 2), eval_workers=2)   # Windows: mỗi worker ~650 MB RAM
 L.set_seed(CFG["seed"])
-DET = RES.parent / "nb1_bienso_yolo" / "plate_det.pt"
-if not DET.exists():
-    DET = ROOT / "models" / "plate_det.pt"
+# YOLO để đánh giá toàn quy trình: kết quả Notebook 1 -> models/plate_det.pt -> bản có sẵn trong dataset mã nguồn (Kaggle)
+DET = next((d for d in (RES.parent / "nb1_bienso_yolo" / "plate_det.pt", ROOT / "models" / "plate_det.pt",
+                        ROOT / "plate_det.pt") if d.exists()), None)
+assert DET is not None, "Không tìm thấy plate_det.pt"
 print("Thiết bị:", DEVICE, torch.cuda.get_device_name(0) if DEVICE == "cuda" else "", "| YOLO dùng cho đánh giá:", DET,
       "| SMOKE" if SMOKE else "")
 ''')
@@ -565,7 +590,7 @@ def items(df):
 real_train, real_val, real_test = items(ocr["train"]), items(ocr["val"]), items(ocr["test"])
 if CFG["real_limit"]:
     real_train, real_val, real_test = real_train[:CFG["real_limit"]], real_val[:500], real_test[:500]
-renderer = L.PlateRenderer()
+renderer = L.PlateRenderer(P / "generator")
 train_ds = ConcatDataset([L.CropOCR(real_train, train=True), L.SyntheticOCR(CFG["synth_per_epoch"], renderer=renderer)])
 def mk(ds, train):
     w = CFG["workers"] if train else CFG["eval_workers"]
@@ -633,8 +658,11 @@ display(cov.round(4)); cov.to_csv(RES / "ocr_confidence.csv", index=False)
     nb.code(r'''
 # toàn quy trình như server: YOLO (Notebook 1) -> cắt biển có lề -> CRNN -> sửa nhầm chữ/số -> kiểm định dạng
 srv = Path(r"C:\Users\OS\OneDrive - The University of Technology\IOT_CKY\pc_server")
-sys.path.insert(0, str(srv))
-from app.plates import fix_plate, is_valid as srv_valid
+if (srv / "app" / "plates.py").exists():   # dùng đúng hàm hậu xử lý của server
+    sys.path.insert(0, str(srv))
+    from app.plates import fix_plate
+else:                                       # Kaggle: bản sao giống hệt trong plate_lib
+    fix_plate = L.fix_plate
 det = YOLO(DET); e2e = []
 crop_label = {Path(r.path).stem: (r.label, r.two_rows) for r in ocr["test"].itertuples()}
 for p in sorted((P / "det" / "images" / "test").glob("vnlp_*.jpg"))[: (100 if SMOKE else 1500)]:
