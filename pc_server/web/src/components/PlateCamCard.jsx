@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { RefreshCw, ScanLine, Video } from 'lucide-react'
 import { api, tokenUrl } from '../api'
 
-const GATES = [['in', 'Cổng vào', '#38bdf8'], ['out', 'Cổng ra', '#f87171']]
+const GATES = [['in', 'Cổng vào', 'var(--in-c)'], ['out', 'Cổng ra', 'var(--out-c)']]
 
 /** Thiết bị ESP32-CAM ở cổng (đặt cố định chỗ quét biển): địa chỉ, khóa, flash, vùng ảnh từng làn.
  *  Phần AI đọc biển nằm ở PlateAiCard. */

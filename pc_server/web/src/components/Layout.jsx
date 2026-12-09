@@ -2,6 +2,7 @@ import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { BarChart3, Car, Cpu, History, LayoutDashboard, LayoutGrid, LogOut, ParkingSquare, ShieldAlert, Users } from 'lucide-react'
 import { useAuth } from '../App.jsx'
 import { useLive } from '../useLive.js'
+import { ThemeButton } from '../theme.jsx'
 
 const NAV = [
   { to: '/', label: 'Tổng quan', icon: LayoutDashboard },
@@ -59,11 +60,14 @@ export default function Layout() {
       <main className="main">
         <header className="topbar">
           <div className="topbar-title">{new Date().toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' })}</div>
-          <div className="pills">
-            <Pill ok={live.connected} label="Máy chủ" />
-            <Pill ok={!!dev?.pi.online} label="Raspberry Pi" />
-            <Pill ok={!!dev?.camera.online} label="Camera" />
-            {dev?.plate?.enabled && <Pill ok={dev.plate.online && dev.plate.model_ready} label="Cam biển số" />}
+          <div className="topbar-right">
+            <div className="pills">
+              <Pill ok={live.connected} label="Máy chủ" />
+              <Pill ok={!!dev?.pi.online} label="Raspberry Pi" />
+              <Pill ok={!!dev?.camera.online} label="Camera" />
+              {dev?.plate?.enabled && <Pill ok={dev.plate.online && dev.plate.model_ready} label="Cam biển số" />}
+            </div>
+            <ThemeButton />
           </div>
         </header>
         <div className="content">

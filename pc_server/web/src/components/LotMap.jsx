@@ -27,7 +27,7 @@ export default function LotMap({ layout, slots, onSelect }) {
         </filter>
         {['in', 'out'].map((k) => (
           <marker key={k} id={`arrow-${k}`} viewBox="0 0 10 10" refX="5" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto-start-reverse">
-            <path d="M0,0 L10,5 L0,10 z" fill={k === 'in' ? '#38bdf8' : '#f87171'} />
+            <path d="M0,0 L10,5 L0,10 z" style={{ fill: k === 'in' ? 'var(--in-c)' : 'var(--out-c)' }} />
           </marker>
         ))}
       </defs>
@@ -82,14 +82,14 @@ export default function LotMap({ layout, slots, onSelect }) {
       {decor.entrance_arrow && (
         <g>
           <line x1={decor.entrance_arrow[0][0]} y1={decor.entrance_arrow[0][1]} x2={decor.entrance_arrow[1][0]} y2={decor.entrance_arrow[1][1]}
-            stroke="#38bdf8" strokeWidth="7" strokeLinecap="round" markerEnd="url(#arrow-in)" />
+            style={{ stroke: 'var(--in-c)' }} strokeWidth="7" strokeLinecap="round" markerEnd="url(#arrow-in)" />
           <text x={gateLabel(decor.entrance_arrow)[0]} y={gateLabel(decor.entrance_arrow)[1]} textAnchor="middle" className="gate-text in">VÀO</text>
         </g>
       )}
       {decor.exit_arrow && (
         <g>
           <line x1={decor.exit_arrow[0][0]} y1={decor.exit_arrow[0][1]} x2={decor.exit_arrow[1][0]} y2={decor.exit_arrow[1][1]}
-            stroke="#f87171" strokeWidth="7" strokeLinecap="round" markerEnd="url(#arrow-out)" />
+            style={{ stroke: 'var(--out-c)' }} strokeWidth="7" strokeLinecap="round" markerEnd="url(#arrow-out)" />
           <text x={gateLabel(decor.exit_arrow)[0]} y={gateLabel(decor.exit_arrow)[1]} textAnchor="middle" className="gate-text out">RA</text>
         </g>
       )}

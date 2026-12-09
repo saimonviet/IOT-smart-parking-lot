@@ -204,7 +204,7 @@ export default function MapEditor({ draft, edit }) {
           onPointerDown={onBgDown} onPointerMove={onMove} onPointerUp={() => { drag.current = null }}>
           <defs>
             <pattern id="ed-grid" width="20" height="20" patternUnits="userSpaceOnUse">
-              <path d="M20 0H0V20" fill="none" stroke="#ffffff0d" strokeWidth="1" />
+              <path d="M20 0H0V20" fill="none" style={{ stroke: 'var(--grid-line)' }} strokeWidth="1" />
             </pattern>
           </defs>
           <rect x="0" y="0" width={width} height={height} rx="14" className="asphalt" />

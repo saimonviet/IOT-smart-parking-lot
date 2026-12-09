@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Loader2, Lock, ParkingSquare, User } from 'lucide-react'
 import { api } from '../api'
 import { useAuth } from '../App.jsx'
+import { ThemeButton } from '../theme.jsx'
 
 export default function Login() {
   const { login } = useAuth()
@@ -26,6 +27,7 @@ export default function Login() {
 
   return (
     <div className="login-page">
+      <ThemeButton className="login-theme" />
       <div className="login-art">
         <div className="login-art-inner">
           <span className="brand-icon big"><ParkingSquare size={34} /></span>
