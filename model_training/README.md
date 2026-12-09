@@ -28,7 +28,7 @@ python -m ipykernel install --user --name parking-train --display-name "Python (
 
 python download_dataset.py     # ~500 MB vào data/
 python build_cache.py          # gói ~157k ảnh vào data/cache/patches.bin (đọc nhanh hơn ~10 lần)
-jupyter lab train_occupancy.ipynb     # chọn kernel "Python (parking-train)", Run All
+jupyter lab nb2_otrong_mobilenet.ipynb   # hoặc nb3_otrong_efficientnet_resnet.ipynb; kernel "Python (parking-train)", Run All
 ```
 
 > Môi trường `.venv`, dữ liệu và cache trên máy này đã được cài và tải sẵn.
@@ -42,7 +42,7 @@ Chạy thử nhanh để kiểm tra lỗi (vài phút, dữ liệu rất nhỏ, 
 
 Chạy không cần mở Jupyter:
 ```powershell
-.\.venv\Scripts\jupyter.exe nbconvert --to notebook --execute train_occupancy.ipynb --inplace --ExecutePreprocessor.timeout=-1
+.\.venv\Scripts\jupyter.exe nbconvert --to notebook --execute nb2_otrong_mobilenet.ipynb --inplace --ExecutePreprocessor.timeout=-1
 ```
 
 ## Train trên Kaggle (GPU miễn phí)
@@ -53,7 +53,7 @@ Không cần upload dữ liệu: ô đầu tiên của notebook tự tải CNRPa
 2. **Tạo Dataset chứa code**: *Create → New Dataset*, kéo thả `parking_lib.py` và `download_dataset.py`,
    đặt tên ví dụ `parking-code`, *Create*.
    Có ảnh xe mô hình tự thu thì nén thư mục `data/custom` (bên trong có `empty/`, `occupied/`) thành `custom.zip` và thả vào cùng Dataset.
-3. **Tạo Notebook**: *Create → New Notebook → File → Import Notebook*, chọn `train_occupancy.ipynb`.
+3. **Tạo Notebook**: *Create → New Notebook → File → Import Notebook*, chọn `nb2_otrong_mobilenet.ipynb` hoặc `nb3_otrong_efficientnet_resnet.ipynb`.
 4. Trong notebook, panel bên phải:
    - *Input → Add Input* → chọn Dataset `parking-code` vừa tạo.
    - *Settings → Accelerator* = **GPU T4 x2** (notebook dùng 1 GPU; tránh P100, PyTorch bản mới không còn hỗ trợ).
@@ -71,22 +71,19 @@ Lưu ý:
 
 ## Notebook làm gì
 
+Notebook ô trống (nb2, nb3) chạy cùng quy trình cho từng mô hình:
+
 1. **Khám phá dữ liệu**: số ảnh theo split / thời tiết / camera, kiểm tra không trùng ngày giữa các split, ảnh mẫu, ảnh tăng cường.
-2. **Sàng lọc kiến trúc**: mAlexNet (baseline của bài báo gốc), MobileNetV3-Small/Large, EfficientNet-B0, ResNet18.
-   Chọn theo F1 **và** thời gian CPU cho 12 ô.
-3. **Optuna** (TPE + MedianPruner): learning rate, weight decay, label smoothing, dropout, warmup, batch size.
-4. **Huấn luyện cuối**: AdamW, cosine + warmup, AMP fp16, EMA trọng số, early stopping theo val loss.
-5. **Đánh giá**: accuracy / precision / recall / F1 / ROC-AUC / AP, ma trận nhầm lẫn, ROC & PR, hiệu chỉnh xác suất
+2. **Optuna** (TPE + MedianPruner): learning rate, weight decay, label smoothing, dropout, warmup, batch size.
+3. **Huấn luyện cuối**: AdamW, cosine + warmup, AMP fp16, EMA trọng số, early stopping theo val loss.
+4. **Đánh giá**: accuracy / precision / recall / F1 / ROC-AUC / AP, ma trận nhầm lẫn, ROC & PR, hiệu chỉnh xác suất
    (ECE + temperature scaling), theo thời tiết và camera, camera chưa thấy, độ bền với nhiễu (sáng/tối, nhiễu, mờ,
    độ phân giải thấp, che khuất), ảnh sai tự tin nhất, Grad-CAM, tốc độ.
-6. **Tinh chỉnh với xe mô hình** nếu có `data/custom/` (xem bên dưới).
-7. **Xuất** `pc_server/models/occupancy.pt` (TorchScript) + `occupancy.json` (ngưỡng, nhiệt độ, metric).
+5. **Xuất** `pc_server/models/occupancy.pt` (TorchScript) + `occupancy.json` (ngưỡng, nhiệt độ, metric).
 
 Hình và bảng kết quả lưu trong `results/`.
 
 ## Bốn notebook chia việc cho nhóm (8 mô hình)
-
-Sinh lại bằng `python make_team_notebooks.py` (sửa mã trong file .py này, không sửa thẳng .ipynb).
 
 | Notebook | Mô hình | Kết quả ghi vào |
 |---|---|---|
@@ -137,8 +134,8 @@ python collect_crops.py --url http://<ip-pi>:8081/snapshot.jpg --occupied 1,3,5,
 # đổi vị trí xe, ánh sáng... chạy lại vài lần; bãi trống hoàn toàn:
 python collect_crops.py --url http://<ip-pi>:8081/snapshot.jpg --occupied "" --frames 20
 ```
-Xem lại `data/custom/empty` và `data/custom/occupied`, xoá ảnh sai, rồi chạy lại notebook. Bước 6 sẽ tự tinh chỉnh
-(trộn thêm 5k ảnh CNR-EXT để mô hình không quên) và báo kết quả trước/sau.
+Xem lại `data/custom/empty` và `data/custom/occupied`, xoá ảnh sai. Lưu ý: notebook nb2/nb3 hiện **chưa** trộn `data/custom/`
+vào huấn luyện.
 
 ## Lưu ý về OneDrive
 
@@ -174,17 +171,14 @@ cd D:\model_training
 .\.venv\Scripts\Activate.ps1
 pip install ultralytics gdown          # (đã cài sẵn trên máy này)
 python prepare_plates.py               # tải ~4 GB, tạo data/plates/det + data/plates/ocr (~1.5 GB). --cleanup để xoá zip
-jupyter lab train_plate.ipynb          # Run All (~3–5 giờ trên RTX 3050 Ti). Chạy thử nhanh: $env:SMOKE="1"
+jupyter lab nb1_bienso_yolo.ipynb      # YOLO phát hiện biển -> plate_det.pt. Chạy thử nhanh: $env:SMOKE="1"
+jupyter lab nb4_bienso_crnn.ipynb      # CRNN đọc ký tự (cần plate_det.pt của nb1 để đánh giá toàn pipeline)
 ```
-Không mở Jupyter: `python -m nbconvert --to notebook --execute train_plate.ipynb --inplace --ExecutePreprocessor.timeout=-1`
 
-Notebook: sàng lọc YOLO11n / YOLO26n / YOLO11s (mAP + tốc độ CPU) → train đầy đủ mô hình được chọn → đánh giá test,
-độ bền (ảnh nhỏ, mờ, tối, nén JPEG) → train CRNN (thật + tổng hợp, AMP, OneCycle, dừng sớm) → độ chính xác cả biển,
-CER, theo 1 dòng / 2 dòng, ngưỡng tin cậy → đánh giá toàn pipeline như server → xuất
-`plate_det.pt`, `plate_ocr.pt` (TorchScript), `plate_ocr.json` và **tự chép vào `pc_server/models/`**.
-Trên dashboard: *Thiết bị → Camera biển số → Nạp lại mô hình* (không cần khởi động lại server).
-
-Sửa notebook: chỉnh `make_plate_notebook.py` rồi `python make_plate_notebook.py` (sinh lại `train_plate.ipynb`).
+nb1: train YOLO11n / YOLO11s / YOLO26n cùng quy trình → so sánh mAP + tốc độ CPU trên tập test → chọn và xuất `plate_det.pt`.
+nb4: train CRNN (thật + tổng hợp, AMP, OneCycle, dừng sớm) → độ chính xác cả biển, CER, theo 1 dòng / 2 dòng
+→ đánh giá toàn pipeline như server → xuất `plate_ocr.pt` (TorchScript) + `plate_ocr.json`.
+Đặt `$env:EXPORT_TO_SERVER="1"` để chép sang `pc_server/models/`, rồi trên dashboard: *Thiết bị → Camera biển số → Nạp lại mô hình*.
 
 ## Xe mô hình: in biển + tinh chỉnh (rất nên làm)
 
@@ -195,6 +189,6 @@ python print_plates.py --random 12 --width-mm 40          # data/plates/print/bi
 python collect_plates.py --url http://<ip-esp32> --key <CAM_KEY> --count 30 --label 51G12345   # đặt từng xe ở cổng
 ```
 `collect_plates.py` lưu ảnh gốc + biển đã cắt vào `data/plates/custom/` và ghi `labels.csv`
-(không truyền `--label` thì tự đoán bằng OCR hiện tại → **mở file sửa lại nhãn**). Chạy lại notebook: ảnh tự thu được
-trộn vào train OCR (nhân 5). Muốn tinh chỉnh cả YOLO, gán khung cho `data/plates/custom/frames` (vd. bằng Roboflow /
+(không truyền `--label` thì tự đoán bằng OCR hiện tại → **mở file sửa lại nhãn**). Notebook nb4 hiện **chưa** trộn ảnh
+tự thu này vào train OCR. Muốn tinh chỉnh cả YOLO, gán khung cho `data/plates/custom/frames` (vd. bằng Roboflow /
 CVAT, xuất YOLO) rồi chép vào `data/plates/det/images|labels/train`.

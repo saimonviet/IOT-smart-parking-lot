@@ -7,7 +7,7 @@ Luồng xử lý khi Pi báo "có xe ở cổng":
   3. Phát hiện biển số (YOLO, models/plate_det.pt) -> cắt biển -> đọc ký tự (CRNN-CTC, models/plate_ocr.pt).
   4. Chuẩn hóa theo định dạng biển Việt Nam, bỏ phiếu giữa các ảnh, lưu ảnh làm bằng chứng.
 
-Mô hình huấn luyện trong D:/model_training (xem train_plate.ipynb), xuất ra pc_server/models/.
+Mô hình huấn luyện trong D:/model_training (xem nb1_bienso_yolo.ipynb, nb4_bienso_crnn.ipynb), xuất ra pc_server/models/.
 """
 import hashlib
 import hmac

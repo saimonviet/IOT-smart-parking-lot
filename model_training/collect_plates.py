@@ -2,7 +2,7 @@
 
 Mỗi lần chụp: lưu ảnh gốc, dùng mô hình phát hiện biển (nếu có) để cắt biển, đoán chữ bằng OCR hiện tại
 và ghi vào data/plates/custom/labels.csv. Sau đó MỞ labels.csv, SỬA cột label cho đúng (hoặc xoá dòng sai),
-rồi chạy lại train_plate.ipynb: ảnh tự thu được trộn vào tập train (nhân 5 lần).
+dùng làm dữ liệu tinh chỉnh OCR.
 
 Chạy (đặt xe có biển ở cổng, đổi xe / góc / ánh sáng giữa các lần):
   python collect_plates.py --url http://192.168.1.50 --key <CAM_KEY> --count 30 --interval 1.5
@@ -94,7 +94,7 @@ def main():
             print(f"[{i + 1}/{args.count}] {stamp}: {n} biển")
             f.flush()
             time.sleep(args.interval)
-    print("Xong. Mở", csv_path, "sửa cột label cho đúng (xoá dòng hỏng), rồi chạy lại train_plate.ipynb")
+    print("Xong. Mở", csv_path, "sửa cột label cho đúng (xoá dòng hỏng), rồi dùng để tinh chỉnh OCR")
 
 
 if __name__ == "__main__":

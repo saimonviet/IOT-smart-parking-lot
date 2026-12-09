@@ -17,7 +17,7 @@ và có giao diện web cho người quản lý.
 | [pc_server/](pc_server/README.md) | Server + nhận diện (YOLO / ảnh nền) + tìm ô gần nhất + giao diện React + Pi giả (`simulator/mock_pi.py`) |
 | [raspberry_pi/](raspberry_pi/README.md) | Chương trình chính (cổng vào/ra, rào, đèn, màn TFT, camera bãi), sơ đồ đấu nối |
 | [esp32_cam/](esp32_cam/esp32_cam.ino) | Firmware ESP32-CAM chụp biển số cho cả cổng vào và cổng ra |
-| `D:\model_training` | Huấn luyện mô hình ô trống + **nhận diện biển số** (`train_plate.ipynb`, xem README trong đó) |
+| `D:\model_training` | Huấn luyện mô hình ô trống + **nhận diện biển số** (4 notebook `nb1`–`nb4`, xem README trong đó) |
 | `scripts/demo.ps1` | Chạy thử cả hệ thống trên PC không cần phần cứng |
 
 ## Hướng dẫn cắm chân (Raspberry Pi 3)
@@ -259,7 +259,7 @@ cho lệnh kế tiếp (`X-Nonce`) nên quét liên tục không tốn thêm lư
 "firmware cũ" trên trang Thiết bị; tạm thời có thể chạy server với `PLATE_CAM_LEGACY=1` (gửi khóa kiểu cũ — không an toàn).
 
 1. **Nạp firmware** `esp32_cam/esp32_cam.ino` (hướng dẫn ở đầu file): chép `secrets.example.h` thành `secrets.h` rồi điền WiFi và `CAM_KEY` (file này không lên git), xem IP trên Serial Monitor.
-2. **Mô hình**: train trong `D:\model_training` (`prepare_plates.py` → `train_plate.ipynb`), notebook tự chép
+2. **Mô hình**: train trong `D:\model_training` (`prepare_plates.py` → `nb1_bienso_yolo.ipynb` → `nb4_bienso_crnn.ipynb`), đặt `EXPORT_TO_SERVER=1` để notebook chép
    `plate_det.pt`, `plate_ocr.pt`, `plate_ocr.json` vào `pc_server/models/`.
 3. **Dashboard → Thiết bị → Camera biển số**: nhập `http://<ip-esp32>` và khóa, bấm *Chụp xem*, chỉnh vùng cổng vào
    (xanh) / cổng ra (đỏ) bao chỗ xe dừng, *Lưu*, rồi *Đọc thử*.

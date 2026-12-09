@@ -237,8 +237,11 @@ def cosine_with_warmup(optimizer, total_steps, warmup_steps):
 
 
 def train_one_epoch(model, loader, optimizer, scheduler, scaler, device, label_smoothing=0.0,
-                    ema=None, max_steps=None):
+                    ema=None, max_steps=None, log_every=0, tag=""):
+    """log_every > 0: in tiến độ mỗi log_every batch (để thấy notebook vẫn đang chạy)."""
     model.train()
+    total = len(loader) if max_steps is None else min(len(loader), max_steps)
+    t0 = time.time()
     crit = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
     tot_loss = tot_ok = n = 0
     use_amp = device.type == "cuda"
@@ -262,6 +265,10 @@ def train_one_epoch(model, loader, optimizer, scheduler, scaler, device, label_s
         tot_loss += loss.item() * len(y)
         tot_ok += (out.argmax(1) == y).sum().item()
         n += len(y)
+        if log_every and (step + 1) % log_every == 0 and step + 1 < total:
+            el = time.time() - t0
+            print(f"    {tag}batch {step + 1}/{total} | loss {tot_loss / n:.4f} acc {tot_ok / n:.4f} | "
+                  f"{el:.0f}s, còn ~{el / (step + 1) * (total - step - 1):.0f}s", flush=True)
     return tot_loss / n, tot_ok / n
 
 
